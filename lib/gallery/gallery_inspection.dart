@@ -131,9 +131,7 @@ extension _GalleryInspection on _GalleryViewState {
     String value(List row) {
       final label = row[0] as String;
       if (['余额', '记录余额'].contains(label)) {
-        return c.current.unknownBalance
-            ? '未知'
-            : c.current.balance(c.includeOverdraft);
+        return c.balanceFor(c.current);
       }
       if (label == '卡片名称') return c.current.name;
       if (label == '交易记录' && kind == 'transit') {
@@ -166,7 +164,7 @@ extension _GalleryInspection on _GalleryViewState {
         '余额读取 (GET BALANCE)',
         c.current.unknownBalance
             ? '未读到余额'
-            : '余额 ${c.current.balance(c.includeOverdraft)}',
+            : '余额 ${c.balanceFor(c.current)}',
         c.current.unknownBalance ? '待核验' : '通过',
       ],
       [
@@ -870,6 +868,8 @@ extension _GalleryInspection on _GalleryViewState {
         ? '未知'
         : app.cardPrefixByIssuerId(qr.issuerIdText)?.cardName ?? '未知';
     final certificate = qr?.issuerCertificate;
+    final capturedAt = app.qr.capturedAt;
+    final validity = capturedAt == null ? null : qr?.validityAt(capturedAt);
     return _list([
       _header('乘车码解析', back: true),
       _text(
@@ -966,9 +966,18 @@ extension _GalleryInspection on _GalleryViewState {
               ),
               _gap(16),
               _text(
-                qr.isQrExpired() ? '二维码已过期' : '获取时有效',
+                switch (validity) {
+                  null => '获取时间未记录',
+                  QrValidity.pending => '获取时尚未生效',
+                  QrValidity.valid => '获取时有效',
+                  QrValidity.expired => '获取时已过期',
+                },
                 role: GalleryTypography.caption,
-                color: qr.isQrExpired() ? t.warn : t.ok,
+                color: validity == null
+                    ? t.muted
+                    : validity == QrValidity.valid
+                    ? t.ok
+                    : t.warn,
               ),
             ],
           ),
@@ -1009,7 +1018,14 @@ extension _GalleryInspection on _GalleryViewState {
             _kv('授权过期时间', _qrClock(qr.authorizationExpiryUtc)),
             _kv('二维码有效时间', '${qr.qrValiditySeconds} 秒'),
             _kv('二维码生成时间', _qrClock(qr.generationTimeUtc)),
-            _kv('二维码状态', qr.isQrExpired() ? '已超出生效窗口' : '有效期内'),
+            QrValidityView(
+              qr: qr,
+              builder: (current) => _kv('二维码状态', switch (current) {
+                QrValidity.pending => '尚未生效',
+                QrValidity.valid => '有效期内',
+                QrValidity.expired => '已超出生效窗口',
+              }),
+            ),
           ],
           initiallyOpen: true,
           surface: false,
@@ -1052,12 +1068,6 @@ extension _GalleryInspection on _GalleryViewState {
           initiallyOpen: false,
           surface: false,
         ),
-        _gap(12),
-        _button(
-          '清除解析结果',
-          app.qrAcquiring ? null : app.clearQr,
-          icon: Icons.delete_outline_rounded,
-        ),
       ] else if (app.qrRaw != null)
         _expand(
           'live-qr:failed-raw',
@@ -1072,6 +1082,20 @@ extension _GalleryInspection on _GalleryViewState {
           '扫描二维码或从相册导入，\n查看 JT/T 1179 乘车码读取信息。',
           icon: Icons.qr_code_2_rounded,
         ),
+      if (qr != null || app.qrRaw != null || app.qrError != null) ...[
+        _gap(12),
+        _button(
+          '清除解析结果',
+          app.qrAcquiring
+              ? null
+              : () async {
+                  if (!await app.clearQr() && mounted) {
+                    _toast('清除乘车码失败，请重试。', type: GalleryFeedbackType.error);
+                  }
+                },
+          icon: Icons.delete_outline_rounded,
+        ),
+      ],
     ], id: 'live-qr');
   }
 

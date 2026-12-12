@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,27 +8,46 @@ import 'package:path_provider/path_provider.dart';
 
 import 'gallery_data.dart';
 
-/// Persistence for user-selected card faces. Image bytes are kept in separate
-/// app-private files; only small crop and size metadata is serialized inline.
+/// App-private persistence for a card's image and both crop regions.
 abstract interface class GalleryFaceStore {
   Future<GalleryFaceSnapshot?> read(String cardId);
   Future<void> write(String cardId, GalleryFaceSnapshot snapshot);
   Future<void> delete(String cardId);
 }
 
+sealed class GalleryFaceBackup {
+  const GalleryFaceBackup();
+}
+
+class _FaceFileBackup extends GalleryFaceBackup {
+  const _FaceFileBackup(this.extension, this.bytes);
+  final String extension;
+  final Uint8List bytes;
+}
+
 @immutable
-class GalleryFaceSnapshot {
+class GalleryFaceSnapshot extends GalleryFaceBackup {
   const GalleryFaceSnapshot({
-    required this.image,
+    required Uint8List this.image,
     required this.width,
     required this.height,
     required this.detail,
     required this.list,
+    this.preset,
   });
 
-  final Uint8List image;
+  const GalleryFaceSnapshot.preset(String this.preset)
+    : image = null,
+      width = 0,
+      height = 0,
+      detail = const GalleryFaceCrop(),
+      list = const GalleryFaceCrop();
+
+  final String? preset;
+  final Uint8List? image;
   final double width;
   final double height;
+  Size? get imageSize => image == null ? null : Size(width, height);
   final GalleryFaceCrop detail;
   final GalleryFaceCrop list;
 }
@@ -49,65 +69,220 @@ class FileGalleryFaceStore implements GalleryFaceStore {
   String _path(Directory dir, String id, String extension) =>
       '${dir.path}${Platform.pathSeparator}${_key(id)}.$extension';
 
-  @override
-  Future<GalleryFaceSnapshot?> read(String cardId) async {
-    final dir = await _directory();
-    final metadata = File(_path(dir, cardId, 'json'));
-    final image = File(_path(dir, cardId, 'img'));
-    if (!await metadata.exists() || !await image.exists()) return null;
-    final data =
-        jsonDecode(await metadata.readAsString()) as Map<String, dynamic>;
-    GalleryFaceCrop crop(String key) {
-      final values = data[key] as Map<String, dynamic>;
-      return GalleryFaceCrop(
-        scale: (values['scale'] as num).toDouble(),
-        offsetX: (values['x'] as num).toDouble(),
-        offsetY: (values['y'] as num).toDouble(),
-        rotation: (values['rotation'] as num).toDouble(),
-      );
-    }
+  // The live projection can read while an edit or deletion is being saved.
+  // Stores in this isolate share the staging path for a given card.
+  static final _pending = <String, Future<void>>{};
 
-    return GalleryFaceSnapshot(
-      image: await image.readAsBytes(),
-      width: (data['width'] as num).toDouble(),
-      height: (data['height'] as num).toDouble(),
-      detail: crop('detail'),
-      list: crop('list'),
-    );
+  Future<T> _withCard<T>(String id, Future<T> Function() action) async {
+    final previous = _pending[id];
+    final done = Completer<void>();
+    _pending[id] = done.future;
+    try {
+      await previous;
+      return await action();
+    } finally {
+      if (identical(_pending[id], done.future)) _pending.remove(id);
+      done.complete();
+    }
   }
 
   @override
-  Future<void> write(String cardId, GalleryFaceSnapshot snapshot) async {
+  Future<GalleryFaceSnapshot?> read(String cardId) async =>
+      await _read(cardId, forUndo: false) as GalleryFaceSnapshot?;
+
+  Future<GalleryFaceBackup?> _read(String cardId, {required bool forUndo}) =>
+      _withCard(cardId, () async {
+        final dir = await _directory();
+        final file = File(_path(dir, cardId, 'face'));
+        late final String header;
+        late final Uint8List bytes;
+        if (await file.exists()) {
+          final contents = await file.readAsBytes();
+          if (forUndo) return _FaceFileBackup('face', contents);
+          final end = contents.indexOf(0x0a);
+          if (end < 0) throw const FormatException('Invalid card face header');
+          header = utf8.decode(Uint8List.sublistView(contents, 0, end));
+          bytes = Uint8List.sublistView(contents, end + 1);
+        } else {
+          final metadata = File(_path(dir, cardId, 'json'));
+          final image = File(_path(dir, cardId, 'img'));
+          final hasMetadata = await metadata.exists();
+          final hasImage = await image.exists();
+          if (hasMetadata != hasImage) {
+            if (forUndo) {
+              return _FaceFileBackup(
+                hasMetadata ? 'json' : 'img',
+                await (hasMetadata ? metadata : image).readAsBytes(),
+              );
+            }
+            throw const FormatException('Incomplete legacy card face');
+          }
+          if (!hasImage) return null;
+          header = await metadata.readAsString();
+          bytes = await image.readAsBytes();
+        }
+        final data = jsonDecode(header) as Map<String, dynamic>;
+        if (data['kind'] == 'preset') {
+          return GalleryFaceSnapshot.preset(data['preset'] as String);
+        }
+        GalleryFaceCrop crop(String key) {
+          final values = data[key] as Map<String, dynamic>;
+          return GalleryFaceCrop(
+            scale: (values['scale'] as num).toDouble(),
+            offsetX: (values['x'] as num).toDouble(),
+            offsetY: (values['y'] as num).toDouble(),
+            rotation: (values['rotation'] as num).toDouble(),
+          );
+        }
+
+        return GalleryFaceSnapshot(
+          image: bytes,
+          preset: data['preset'] as String?,
+          width: (data['width'] as num).toDouble(),
+          height: (data['height'] as num).toDouble(),
+          detail: crop('detail'),
+          list: crop('list'),
+        );
+      });
+
+  @override
+  Future<void> write(
+    String cardId,
+    GalleryFaceSnapshot snapshot,
+  ) => _withCard(cardId, () async {
     final dir = await _directory();
-    final image = File(_path(dir, cardId, 'img'));
-    final metadata = File(_path(dir, cardId, 'json'));
     Map<String, double> encodedCrop(GalleryFaceCrop crop) => {
       'scale': crop.scale,
       'x': crop.offsetX,
       'y': crop.offsetY,
       'rotation': crop.rotation,
     };
-    final json = jsonEncode({
-      'width': snapshot.width,
-      'height': snapshot.height,
-      'detail': encodedCrop(snapshot.detail),
-      'list': encodedCrop(snapshot.list),
-    });
-    final temp = File('${image.path}.tmp');
-    await temp.writeAsBytes(snapshot.image, flush: true);
-    if (await image.exists()) await image.delete();
-    await temp.rename(image.path);
-    await metadata.writeAsString(json, flush: true);
-  }
+    final bytes = snapshot.image;
+    final header = jsonEncode(
+      bytes == null
+          ? {'kind': 'preset', 'preset': snapshot.preset}
+          : {
+              'preset': ?snapshot.preset,
+              'width': snapshot.width,
+              'height': snapshot.height,
+              'detail': encodedCrop(snapshot.detail),
+              'list': encodedCrop(snapshot.list),
+            },
+    );
+    // A single rename publishes the UTF-8 metadata line and raw image together.
+    // A partial staging file is ignored on restart and truncated by the next save.
+    final file = File(_path(dir, cardId, 'face'));
+    final staging = File('${file.path}.tmp');
+    final output = await staging.open(mode: FileMode.write);
+    try {
+      await output.writeString('$header\n');
+      if (bytes != null) await output.writeFrom(bytes);
+      await output.flush();
+    } finally {
+      await output.close();
+    }
+    await staging.rename(file.path);
+    try {
+      await _remove(dir, cardId, const ['json', 'img', 'img.tmp']);
+    } on FileSystemException {
+      // The new snapshot is already committed. Deletion retries legacy cleanup.
+    }
+  });
 
-  @override
-  Future<void> delete(String cardId) async {
-    final dir = await _directory();
-    for (final extension in ['img', 'json']) {
-      final file = File(_path(dir, cardId, extension));
+  Future<bool> _restorePart(String id, _FaceFileBackup part) =>
+      _withCard(id, () async {
+        final dir = await _directory();
+        for (final extension in ['face', 'img', 'json']) {
+          if (extension != part.extension &&
+              await File(_path(dir, id, extension)).exists()) {
+            return false;
+          }
+        }
+        final file = File(_path(dir, id, part.extension));
+        if (await file.exists()) {
+          return listEquals(await file.readAsBytes(), part.bytes);
+        }
+        final staging = File(_path(dir, id, 'img.tmp'));
+        await staging.writeAsBytes(part.bytes, flush: true);
+        await staging.rename(file.path);
+        return true;
+      });
+
+  Future<void> _remove(
+    Directory dir,
+    String id,
+    List<String> extensions,
+  ) async {
+    for (final extension in extensions) {
+      final file = File(_path(dir, id, extension));
       if (await file.exists()) await file.delete();
     }
   }
+
+  @override
+  Future<void> delete(String cardId) => _withCard(cardId, () async {
+    final dir = await _directory();
+    // Remove legacy data first so clearing the committed face cannot revive it.
+    await _remove(dir, cardId, const [
+      'json',
+      'img',
+      'img.tmp',
+      'face.tmp',
+      'face',
+    ]);
+  });
+}
+
+enum GalleryGlanceType {
+  cardCount,
+  todaySpending,
+  todayTrips,
+  monthSpending,
+  knowledge,
+  recentCard,
+}
+
+@immutable
+class GalleryGlanceConfig {
+  GalleryGlanceConfig({
+    required Iterable<GalleryGlanceType> types,
+    required this.hideAmounts,
+  }) : types = List.unmodifiable(types.toSet().take(limit));
+
+  const GalleryGlanceConfig.defaults()
+    : types = const [
+        GalleryGlanceType.cardCount,
+        GalleryGlanceType.todayTrips,
+        GalleryGlanceType.todaySpending,
+        GalleryGlanceType.recentCard,
+      ],
+      hideAmounts = true;
+
+  static const limit = 4;
+  final List<GalleryGlanceType> types;
+  final bool hideAmounts;
+
+  factory GalleryGlanceConfig.decode(String? text) {
+    if (text == null) return const GalleryGlanceConfig.defaults();
+    final data = jsonDecode(text);
+    if (data is! Map || data['types'] is! List) {
+      throw const FormatException('Invalid sidebar glance configuration');
+    }
+    final names = data['types'] as List;
+    final byName = GalleryGlanceType.values.asNameMap();
+    final types = [for (final name in names) ?byName[name]];
+    return GalleryGlanceConfig(
+      types: types.isEmpty && names.isNotEmpty
+          ? const GalleryGlanceConfig.defaults().types
+          : types,
+      hideAmounts: data['hideAmounts'] != false,
+    );
+  }
+
+  String encode() => jsonEncode({
+    'types': types.map((type) => type.name).toList(),
+    'hideAmounts': hideAmounts,
+  });
 }
 
 /// The host supplies preference persistence; card-face persistence defaults to
@@ -116,14 +291,34 @@ class GalleryPreferences extends ChangeNotifier {
   GalleryPreferences({
     this.readEnabled,
     this.writeEnabled,
+    this.readGlance,
+    this.writeGlance,
     GalleryFaceStore? faceStore,
   }) : faceStore = faceStore ?? FileGalleryFaceStore();
 
   final Future<bool> Function()? readEnabled;
   final Future<void> Function(bool)? writeEnabled;
+  final Future<String?> Function()? readGlance;
+  final Future<void> Function(String)? writeGlance;
+  GalleryGlanceConfig _glance = const GalleryGlanceConfig.defaults();
+  GalleryGlanceConfig get glance => _glance;
+  bool glanceLoading = false;
+  String? glanceError;
+  int _glanceRevision = 0;
+  Future<void> _glanceWrites = Future.value();
   final GalleryFaceStore faceStore;
   String? faceError;
   final Map<String, Future<GalleryFaceSnapshot?>> _faceReads = {};
+  // Mounted cards hold their own image. Keep recently used persisted images
+  // within both bounds, independent of how far the user scrolls.
+  static const _faceCacheBytes = 16 * 1024 * 1024;
+  static const _faceCacheEntries = 64;
+  final _cachedFaceSizes = <String, int>{};
+  int _cachedBytes = 0;
+  final _faceRevisions = <String, int>{};
+  final _appliedFaceRevision = Expando<int>();
+  final _unpersisted = <String>{};
+  final _faceWrites = <String, Future<bool>>{};
   bool enabled = true;
   bool loading = false;
   String? error;
@@ -133,6 +328,52 @@ class GalleryPreferences extends ChangeNotifier {
   Future<void>? _writes;
 
   Future<void> load() async {
+    await Future.wait([_loadEnabled(), _loadGlance()]);
+  }
+
+  Future<void> _loadGlance() async {
+    final read = readGlance;
+    if (_disposed || glanceLoading || read == null) return;
+    glanceLoading = true;
+    final revision = _glanceRevision;
+    notifyListeners();
+    try {
+      final saved = GalleryGlanceConfig.decode(await read());
+      if (!_disposed && revision == _glanceRevision) {
+        _glance = saved;
+        glanceError = null;
+      }
+    } catch (_) {
+      if (!_disposed && revision == _glanceRevision) {
+        glanceError = '无法读取速览设置。';
+      }
+    } finally {
+      if (!_disposed) {
+        glanceLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> setGlance(GalleryGlanceConfig value) {
+    if (_disposed) return Future.value();
+    final revision = ++_glanceRevision;
+    _glance = value;
+    glanceError = null;
+    notifyListeners();
+    return _glanceWrites = _glanceWrites.then((_) async {
+      try {
+        await writeGlance?.call(value.encode());
+      } catch (_) {
+        if (!_disposed && revision == _glanceRevision) {
+          glanceError = '速览设置未保存，当前选择仅在本次会话生效。';
+          notifyListeners();
+        }
+      }
+    });
+  }
+
+  Future<void> _loadEnabled() async {
     if (_disposed || loading || readEnabled == null) return;
     loading = true;
     final revision = _revision;
@@ -178,69 +419,171 @@ class GalleryPreferences extends ChangeNotifier {
   }
 
   Future<void> restoreFaceImages(Iterable<GalleryCard> cards) async {
+    for (final card in cards) {
+      await restoreFaceImage(card);
+    }
+  }
+
+  void _forgetCachedSize(String id) {
+    _cachedBytes -= _cachedFaceSizes.remove(id) ?? 0;
+  }
+
+  void _cacheFace(String id, GalleryFaceSnapshot? saved) {
+    _forgetCachedSize(id);
+    final size = saved?.image?.lengthInBytes ?? 0;
+    _cachedFaceSizes[id] = size;
+    _cachedBytes += size;
+    while (_cachedBytes > _faceCacheBytes ||
+        _cachedFaceSizes.length > _faceCacheEntries) {
+      final oldest = _cachedFaceSizes.keys.first;
+      _forgetCachedSize(oldest);
+      _faceReads.remove(oldest);
+    }
+  }
+
+  // A visible page shares attempts across rebuilds for the duration of one
+  // visit. Explicit restores can retry immediately after a storage failure.
+  Future<void> restoreFaceImage(
+    GalleryCard card, {
+    Expando<int>? attempts,
+  }) async {
+    final id = card.id;
+    final revision = _faceRevisions[id] ?? 0;
+    if (_disposed ||
+        _appliedFaceRevision[card] == revision ||
+        attempts?[card] == revision ||
+        revision == 0 && card.image != null) {
+      return;
+    }
+    attempts?[card] = revision;
+    _appliedFaceRevision[card] = revision;
+    final read = _faceReads[id] ??= Future.sync(() => faceStore.read(id));
     try {
-      for (final card in cards) {
-        if (card.image != null) continue;
-        final read = _faceReads[card.id] ??= faceStore.read(card.id);
-        final saved = await read;
-        if (saved == null ||
-            card.image != null ||
-            !identical(_faceReads[card.id], read)) {
-          continue;
-        }
-        card.image = saved.image;
-        card.imageSize = Size(saved.width, saved.height);
-        card.detailCrop = saved.detail;
-        card.listCrop = saved.list;
+      final saved = await read;
+      if (_disposed || revision != (_faceRevisions[id] ?? 0)) return;
+      if (identical(_faceReads[id], read) && !_unpersisted.contains(id)) {
+        _cacheFace(id, saved);
       }
+      if (saved == null && card.image == null ||
+          card.image != null && revision == 0) {
+        return;
+      }
+      card.image = saved?.image;
+      card.imageSize = saved?.imageSize;
+      if (saved?.preset case final preset?) card.face = preset;
+      card.detailCrop = saved?.detail ?? const GalleryFaceCrop();
+      card.listCrop = saved?.list ?? const GalleryFaceCrop();
       faceError = null;
     } catch (_) {
+      if (_disposed || revision != (_faceRevisions[id] ?? 0)) return;
+      if (identical(_faceReads[id], read)) _faceReads.remove(id);
+      _appliedFaceRevision[card] = null;
+      // A later rebuild may retry. Repeated failures must not trigger another rebuild.
+      if (faceError == '无法恢复已保存的卡面图片。') return;
       faceError = '无法恢复已保存的卡面图片。';
     }
-    if (!_disposed) notifyListeners();
+    notifyListeners();
   }
 
-  Future<bool> saveFaceImage(GalleryCard card) async {
+  Future<bool> saveFaceImage(GalleryCard card) {
     final bytes = card.image;
     final size = card.imageSize;
-    if (bytes == null || size == null) {
-      await clearFaceImage(card.id);
-      return faceError == null;
-    }
-    final snapshot = GalleryFaceSnapshot(
-      image: bytes,
-      width: size.width,
-      height: size.height,
-      detail: card.detailCrop,
-      list: card.listCrop,
-    );
-    _faceReads[card.id] = Future.value(snapshot);
-    try {
-      await faceStore.write(card.id, snapshot);
-      faceError = null;
-    } catch (_) {
-      faceError = '卡面图片未能保存到本机。';
-    }
-    if (!_disposed) notifyListeners();
-    return faceError == null;
+    final snapshot = bytes == null || size == null
+        ? null
+        : GalleryFaceSnapshot(
+            image: bytes,
+            preset: card.face,
+            width: size.width,
+            height: size.height,
+            detail: card.detailCrop,
+            list: card.listCrop,
+          );
+    final write = persistFaceSnapshot(card.id, snapshot);
+    _appliedFaceRevision[card] = _faceRevisions[card.id];
+    return write;
   }
 
-  Future<void> clearFaceImage(String cardId) async {
-    _faceReads[cardId] = Future.value();
-    try {
-      await faceStore.delete(cardId);
-      faceError = null;
-    } catch (_) {
-      faceError = '已更换卡面，但旧图片未能从本机清除。';
-    }
-    if (!_disposed) notifyListeners();
+  Future<GalleryFaceBackup?> snapshotForUndo(String cardId) async {
+    // The live preview can retain an edit that failed to reach disk.
+    await _faceWrites[cardId];
+    final store = faceStore;
+    return store is FileGalleryFaceStore
+        ? store._read(cardId, forUndo: true)
+        : store.read(cardId);
   }
 
-  Future<void> retry() => _readFailed ? load() : setEnabled(enabled);
+  Future<bool> restoreFaceBackup(String id, GalleryFaceBackup backup) async {
+    if (backup is GalleryFaceSnapshot) return persistFaceSnapshot(id, backup);
+    final store = faceStore;
+    if (store is! FileGalleryFaceStore || backup is! _FaceFileBackup) {
+      return false;
+    }
+    await _faceWrites[id];
+    try {
+      final restored = await store._restorePart(id, backup);
+      if (restored && !_disposed) {
+        _faceRevisions[id] = (_faceRevisions[id] ?? 0) + 1;
+        _faceReads.remove(id);
+        _forgetCachedSize(id);
+        notifyListeners();
+      }
+      return restored;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  Future<bool> clearFaceImage(String cardId) =>
+      persistFaceSnapshot(cardId, null);
+
+  Future<bool> persistFaceSnapshot(String id, GalleryFaceSnapshot? snapshot) {
+    final revision = (_faceRevisions[id] ?? 0) + 1;
+    _faceRevisions[id] = revision;
+    _forgetCachedSize(id);
+    _unpersisted.add(id);
+    _faceReads[id] = Future.value(snapshot);
+    // Serialize writes for one card so a late replacement cannot undo a clear.
+    return _faceWrites[id] = (_faceWrites[id] ?? Future.value(true)).then((
+      _,
+    ) async {
+      try {
+        if (snapshot == null) {
+          await faceStore.delete(id);
+        } else {
+          await faceStore.write(id, snapshot);
+        }
+        if (!_disposed && _faceRevisions[id] == revision) {
+          _unpersisted.remove(id);
+          _cacheFace(id, snapshot);
+          faceError = null;
+        }
+        return true;
+      } catch (_) {
+        // Keep the chosen bytes (or the clear) for this session on failure.
+        if (!_disposed && _faceRevisions[id] == revision) {
+          faceError = switch (snapshot) {
+            null => '已更换卡面，但旧图片未能从本机清除。',
+            GalleryFaceSnapshot(image: null) => '卡面预设未能保存到本机。',
+            _ => '卡面图片未能保存到本机。',
+          };
+        }
+        return false;
+      } finally {
+        if (_faceRevisions[id] == revision) {
+          _faceWrites.remove(id);
+          if (!_disposed) notifyListeners();
+        }
+      }
+    });
+  }
+
+  Future<void> retry() => _readFailed ? _loadEnabled() : setEnabled(enabled);
 
   @override
   void dispose() {
     _disposed = true;
+    _faceReads.clear();
+    _cachedFaceSizes.clear();
     super.dispose();
   }
 }

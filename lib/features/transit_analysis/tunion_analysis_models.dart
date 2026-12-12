@@ -14,6 +14,8 @@ const int kWalletAnchoredBalanceParseVersion = 8;
 
 /// 行程解析口径版本：解析 / 关联规则变更时递增，随读取批次持久化，
 /// 历史数据据此识别产出批次所用的解析口径。
+/// v20 杭州通按同批钱包原文关联 TU 与 CU 消费及充值，并保留 CU 消费地点证据。
+/// v19 澳门通按原始钱包单位换算余额，从交易原码识别序号、类型、澳门分金额和当地时间。
 /// v18 按逐应用探测取得的 TU 钱包身份识别上海本地终端，并保留同笔 CU 流水的地点证据。
 /// v17 识别 CU 0x06 的充值，并按原文合并上海钱包跨文件的充值副本。
 /// v16 充值流水只与充值过程记录关联，乘车过程保留给其他交易。
@@ -21,7 +23,7 @@ const int kWalletAnchoredBalanceParseVersion = 8;
 /// v14 纳入城际铁路分类与绍兴限定的1A/1E同侧展示关联。
 /// v13 接入沈阳受理方限定的 0x15/0x16 进出站语义；历史捕获不重写。
 /// v12 已按受理方证据识别沈阳 EP 轨道金额的小端布局。
-const int kTripParseVersion = 18;
+const int kTripParseVersion = 20;
 
 /// 识别证据：来源、说明与权重（0 表示"出场但未命中"）。
 class Evidence {
@@ -55,10 +57,6 @@ class CardIdentity {
     required this.confidence,
     this.evidence = const [],
   });
-
-  bool get isKnown => cityName != null || operatorName != null;
-
-  String get confidenceText => '${(confidence * 100).round()}%';
 }
 
 /// 钱包货币：金额字段口径为该货币的最小单位（分），展示符号与单位随
@@ -142,6 +140,7 @@ class WalletSummary {
 /// 未来可扩展为进/出站配对的完整行程）。
 class TransitTrip {
   final DateTime time;
+  final bool wallClockUsesUtcCarrier;
   final int amountFen;
   final int overdraftLimitFen;
   final bool isConsume;
@@ -239,6 +238,7 @@ class TransitTrip {
 
   const TransitTrip({
     required this.time,
+    this.wallClockUsesUtcCarrier = false,
     required this.amountFen,
     required this.overdraftLimitFen,
     required this.isConsume,
@@ -325,13 +325,6 @@ class ComplianceReport {
   final int scorePercent;
 
   const ComplianceReport({required this.items, required this.scorePercent});
-
-  int get passCount =>
-      items.where((i) => i.status == ComplianceStatus.pass).length;
-  int get warnCount =>
-      items.where((i) => i.status == ComplianceStatus.warn).length;
-  int get failCount =>
-      items.where((i) => i.status == ComplianceStatus.fail).length;
 }
 
 /// 异常严重级别。
@@ -590,111 +583,6 @@ bool _intercityTransactionRepresents(
       1;
 }
 
-/// 0x1A 城市轨道记录是否与 0x1E 过程记录描述同一进 / 出站侧：
-/// 类型、时间、城市及金额 / 终端互证；仅凭时间或金额相似不成立。
-bool railRecordMatchesProcess(TransitRecord rail, TUnionTripRecord process) {
-  if (!process.isCityRail) return false;
-  final entry = _processEntrySide(process.journeyTypeCode);
-  if (entry == null) return false;
-  return _matchesProcessEvidence(
-    source: process,
-    entry: entry,
-    time: entry ? rail.entryTime : rail.exitTime,
-    city: entry ? rail.entryCityCode : rail.exitCityCode,
-    terminal: entry ? rail.entryTerminalId : rail.exitTerminalId,
-    amount: entry ? rail.entryAmountFen : rail.exitAmountFen,
-  );
-}
-
-bool? _processEntrySide(int typeCode) => switch (typeCode) {
-  0x01 || 0x03 => true,
-  0x02 || 0x04 => false,
-  _ => null,
-};
-
-bool matchesLegacyProcessSide(TransitTrip trip, TripEntry side) {
-  final source = trip.matchedProcessTrip;
-  if (source == null || !trip.isConsume) return false;
-  switch (side) {
-    case RailRecordEntry(:final record, :final isEntry):
-      if (!source.isCityRail) return false;
-      return _matchesProcessEvidence(
-        source: source,
-        entry: isEntry,
-        time: isEntry ? record.entryTime : record.exitTime,
-        city: isEntry ? record.entryCityCode : record.exitCityCode,
-        terminal: isEntry ? record.entryTerminalId : record.exitTerminalId,
-        amount: isEntry ? record.entryAmountFen : record.exitAmountFen,
-      );
-    case BusRecordEntry(:final record, :final isEntry):
-      if (!source.isBus) return false;
-      return _matchesProcessEvidence(
-        source: source,
-        entry: isEntry,
-        time: isEntry ? record.entryTime : record.exitTime,
-        city: isEntry ? record.entryCityCode : record.exitCityCode,
-        terminal: isEntry ? record.entryTerminalId : record.exitTerminalId,
-        // 公交 transactionAmountFen 未声明侧归属，不能用作任一侧金额证据。
-        amount: null,
-      );
-    default:
-      return false;
-  }
-}
-
-bool _matchesProcessEvidence({
-  required TUnionTripRecord source,
-  required bool entry,
-  required DateTime? time,
-  required String? city,
-  required String? terminal,
-  required int? amount,
-}) {
-  final sourceEntry = _processEntrySide(source.journeyTypeCode);
-  if (sourceEntry == null || entry != sourceEntry) return false;
-  String? validHex(String? value, int length) {
-    final text = value?.trim().toUpperCase();
-    if (text == null ||
-        !RegExp('^[0-9A-F]{$length}\$').hasMatch(text) ||
-        RegExp(r'^[0F]+$').hasMatch(text)) {
-      return null;
-    }
-    return text;
-  }
-
-  final validCity = validHex(city, 4);
-  if (time == null ||
-      time != source.time ||
-      validCity == null ||
-      validCity != validHex(source.cityCode, 4)) {
-    return false;
-  }
-  if (amount != null && amount != source.amountFen) return false;
-  final sideTerminal = validHex(terminal, 16);
-  final sourceTerminal = validHex(source.terminalId, 16);
-  if (sideTerminal != null &&
-      sourceTerminal != null &&
-      sideTerminal != sourceTerminal) {
-    return false;
-  }
-  // 无侧金额（包括公交）时必须另有同侧终端证据。
-  return amount != null ||
-      (sideTerminal != null && sideTerminal == sourceTerminal);
-}
-
-/// 0x1E 记录同一性判定（跨快照重建对象后仍可按值关联）：
-/// 优先按原始 HEX；无原始字节时按 类型 + 时间 + 金额 + 终端 四要素。
-bool sameProcessRecord(TUnionTripRecord a, TUnionTripRecord b) {
-  if (identical(a, b)) return true;
-  final ra = a.rawHex;
-  final rb = b.rawHex;
-  if (ra != null && rb != null) return ra == rb;
-  return a.typeCode == b.typeCode &&
-      a.time == b.time &&
-      a.amountFen == b.amountFen &&
-      a.terminalId == b.terminalId;
-}
-
 /// 0x1A 记录 1 拆分：进站侧（有进站时间时）+ 出站侧（有出站时间时）；
 /// 两侧时间均未写入时保留一条出站侧兜底（时间排在行程流末尾）。
 List<TripEntry> _railHalves(TransitRecord rail) {
@@ -714,67 +602,11 @@ List<TripEntry> _busHalves(BusTransitRecord bus) {
   return halves.isEmpty ? [BusRecordEntry(bus, isEntry: false)] : halves;
 }
 
-/// 行程流统一统计口径（三类计数互不混用；0x1E / 0x1A 过程记录
-/// 不重复计入交易与消费）：
-/// - [transactionCount] / [consumeCount]：0x18 交易明细笔数 / 其中消费；
-/// - [processEventCount]：独立展示的 0x1E 与 0x1A 过程事件条数
-///   （已与交易确认重复合并的不重复计数）；
-/// - [tripCount]：实际行程数 = 0x18 消费交易 + 未关联 0x1E 的
-///   出站 / 结算类记录（入站 / 上车类过程不计行程）。
-class TripStreamStats {
-  final int transactionCount;
-  final int consumeCount;
-  final int processEventCount;
-  final int tripCount;
-
-  const TripStreamStats({
-    required this.transactionCount,
-    required this.consumeCount,
-    required this.processEventCount,
-    required this.tripCount,
-  });
-
-  String get summaryText =>
-      '交易 $transactionCount 笔（消费 $consumeCount） · '
-      '过程事件 $processEventCount 条 · 行程 $tripCount 次';
-}
-
-TripStreamStats summarizeTripStream(List<TripEntry> stream) {
-  var txn = 0, consume = 0, process = 0, trips = 0;
-  for (final entry in stream) {
-    switch (entry) {
-      case TransactionTripEntry(:final trip):
-        txn++;
-        if (trip.isConsume) {
-          consume++;
-          trips++;
-        }
-      case ProcessTripEntry(:final record):
-        process++;
-        if (!record.isEntry) trips++;
-      case RailRecordEntry():
-      case BusRecordEntry():
-        process++;
-    }
-  }
-  return TripStreamStats(
-    transactionCount: txn,
-    consumeCount: consume,
-    processEventCount: process,
-    tripCount: trips,
-  );
-}
-
 /// 行程流按自然日分组（流已按时间倒序，组内保持原顺序）。
 class TripDateGroup {
   final DateTime date;
   final List<TripEntry> entries;
   const TripDateGroup({required this.date, required this.entries});
-
-  String get dateText =>
-      '${date.year}-'
-      '${date.month.toString().padLeft(2, '0')}-'
-      '${date.day.toString().padLeft(2, '0')}';
 }
 
 List<TripDateGroup> groupTripsByDate(List<TripEntry> stream) {

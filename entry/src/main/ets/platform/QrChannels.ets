@@ -6,6 +6,10 @@ import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { BinaryMessenger, MethodCall, MethodChannel, MethodResult, SurfaceTextureEntry, TextureRegistry } from '@ohos/flutter_ohos';
 
+const MAX_PICKED_IMAGE_BYTES = 20 * 1024 * 1024;
+
+class PickedImageTooLarge extends Error {}
+
 export class QrChannels {
   private readonly scanner: MethodChannel;
   private readonly picker: MethodChannel;
@@ -31,7 +35,16 @@ export class QrChannels {
     this.picker.setMethodCallHandler({
       onMethodCall: (call: MethodCall, result: MethodResult): void => {
         if (call.method === 'pickImage') {
-          this.pickImage(result);
+          const requested: Object | null = call.args instanceof Map ? call.argument('maxBytes') : null;
+          let maxBytes = MAX_PICKED_IMAGE_BYTES;
+          if (requested != null) {
+            if (typeof requested !== 'number' || !Number.isSafeInteger(requested) || requested <= 0) {
+              result.error('bad_argument', '图片大小限制无效', null);
+              return;
+            }
+            maxBytes = Math.min(requested, maxBytes);
+          }
+          this.pickImage(maxBytes, result);
         } else if (call.method === 'releaseImage') {
           this.releaseImage(call.argument('path') as string).then(() => result.success(null));
         } else {
@@ -90,7 +103,7 @@ export class QrChannels {
     await active?.close();
   }
 
-  private async pickImage(result: MethodResult): Promise<void> {
+  private async pickImage(maxBytes: number, result: MethodResult): Promise<void> {
     if (this.picking) {
       result.error('picker_busy', '相册已经打开', null);
       return;
@@ -110,12 +123,9 @@ export class QrChannels {
       }
       const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
       try {
-        if ((await fileIo.stat(file.fd)).size > 20 * 1024 * 1024) {
-          result.error('image_too_large', '请选择不大于 20 MB 的图片', null);
-          return;
-        }
+        if ((await fileIo.stat(file.fd)).size > maxBytes) throw new PickedImageTooLarge();
         path = `${this.context.cacheDir}/trafarch-qr-${Date.now()}-${++this.imageId}.img`;
-        await fileIo.copyFile(file.fd, path);
+        await this.copyPickedImage(file.fd, path, maxBytes);
       } finally {
         await fileIo.close(file);
       }
@@ -128,10 +138,36 @@ export class QrChannels {
       }
     } catch (error) {
       if (path) await fileIo.unlink(path).catch(() => {});
-      const failure = error as BusinessError;
-      result.error('pick_failed', '无法读取所选图片，请重试', failure.code ?? null);
+      if (error instanceof PickedImageTooLarge) {
+        result.error('image_too_large', '所选图片超过大小限制', null);
+      } else {
+        result.error('pick_failed', '无法读取所选图片，请重试', (error as BusinessError).code ?? null);
+      }
     } finally {
       this.picking = false;
+    }
+  }
+
+  private async copyPickedImage(source: number, path: string, maxBytes: number): Promise<void> {
+    const target = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
+    try {
+      const buffer = new ArrayBuffer(64 * 1024);
+      let size = 0;
+      while (!this.disposed) {
+        const count = await fileIo.read(source, buffer);
+        if (count === 0) break;
+        size += count;
+        if (size > maxBytes) throw new PickedImageTooLarge();
+
+        let remaining = buffer.slice(0, count);
+        while (remaining.byteLength > 0) {
+          const written = await fileIo.write(target.fd, remaining);
+          if (written <= 0) throw new Error('Incomplete image copy');
+          remaining = remaining.slice(written);
+        }
+      }
+    } finally {
+      await fileIo.close(target);
     }
   }
 

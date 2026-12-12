@@ -31,11 +31,13 @@ List<int> _suicaRecord({int balance = 1000}) {
 class _ScriptedTag {
   _ScriptedTag({
     this.historyBlock1,
+    this.balanceBlock,
     this.serviceAvailable = true,
     this.balance = 1000,
   });
 
   final List<int>? historyBlock1;
+  final List<int>? balanceBlock;
   final bool serviceAvailable;
   final int balance;
 
@@ -70,7 +72,7 @@ class _ScriptedTag {
       index += 2;
       final blockNumber = element & 0x0FFF;
       if (blockNumber == 0) {
-        blocks.add(_suicaBalanceBlock(balance: balance));
+        blocks.add(balanceBlock ?? _suicaBalanceBlock(balance: balance));
       } else if (blockNumber == 1 && historyBlock1 != null) {
         blocks.add(historyBlock1!);
       } else {
@@ -307,7 +309,7 @@ void main() {
     expect(record.rawHex, isNotEmpty);
   });
 
-  test('八达通：只识别卡型，不读取未知服务、不显示 0 余额', () async {
+  test('八达通：余额读取无响应时保留卡型和失败状态', () async {
     final context = FelicaCardContext(
       idm: '012E3A4B5C6D7E8F',
       idmBytes: _idm,
@@ -317,7 +319,7 @@ void main() {
     const adapter = OctopusAdapter();
     expect(await adapter.matches(context), isTrue);
     final result = await adapter.read(context);
-    expect(result.state, FelicaReadState.unsupported);
+    expect(result.state, FelicaReadState.tagLost);
     expect(result.wallets.single.balanceMinorUnits, isNull);
     expect(result.wallets.single.balanceText, isNull);
   });
@@ -338,6 +340,19 @@ void main() {
     expect(tx.decoded, isTrue);
     expect(result.rawBlocks.length, 20);
     expect(result.state, FelicaReadState.success);
+  });
+
+  test('Suica 空余额块不能作为零日元的证据，实际零余额仍可核实', () async {
+    for (final marker in [0, 0x80]) {
+      final block = List<int>.filled(16, 0)..[3] = marker;
+      final result = await FelicaReader(_ScriptedTag(balanceBlock: block).transceive).read();
+      expect(result.wallets.single.balanceVerified, isFalse);
+      expect(result.wallets.single.balanceMinorUnits, isNull);
+      expect(result.rawBlocks.firstWhere((row) => row.label == '余额块 0').bytes, block);
+    }
+    final actualZero = await FelicaReader(_ScriptedTag(balance: 0).transceive).read();
+    expect(actualZero.wallets.single.balanceVerified, isTrue);
+    expect(actualZero.wallets.single.balanceMinorUnits, 0);
   });
 
   test('Suica 端到端：卡内 500 日元不按前两字节误读成 1810', () async {
@@ -457,7 +472,7 @@ void main() {
     expect(result.wallets, hasLength(1));
     expect(result.wallets.single.kind, FelicaWalletKind.octopusHkd);
     expect(result.wallets.single.currency, 'HKD');
-    expect(result.wallets.single.readState, FelicaWalletReadState.unsupported);
+    expect(result.wallets.single.readState, FelicaWalletReadState.failed);
     expect(result.wallets.single.balanceText, isNull);
     expect(result.crossBorder, isNull);
     expect(result.transitCapability, isNull);
@@ -512,12 +527,10 @@ void main() {
     ]);
 
     expect(result.wallets.map((w) => w.currency), ['HKD', 'CNY']);
-    expect(
-      result.wallets.every(
-        (w) => w.readState == FelicaWalletReadState.unsupported,
-      ),
-      isTrue,
-    );
+    expect(result.wallets.map((w) => w.readState), [
+      FelicaWalletReadState.failed,
+      FelicaWalletReadState.unsupported,
+    ]);
     expect(result.wallets.every((w) => w.balanceText == null), isTrue);
     expect(result.crossBorder, isNull);
     expect(result.transitCapability, contains('岭南通'));

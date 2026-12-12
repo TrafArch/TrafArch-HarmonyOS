@@ -10,6 +10,27 @@ import 'package:transit_card_analyzer/platform/storage/log_exporter.dart';
 import 'package:transit_card_analyzer/shared/diagnostics/diagnostic_event.dart';
 
 void main() {
+  test('大日志在后台解析，读取期间界面事件仍能执行', () async {
+    final store = _ReadTurnStore();
+    final logger = AppLogger(store: store)..enabled = true;
+    addTearDown(logger.close);
+    final sink = logger.startSession('large-log');
+    for (var i = 0; i < 200; i++) {
+      sink.event(
+        'physical_frame',
+        data: {'index': i, 'response': List.filled(128, 255)},
+      );
+    }
+    sink.end(DiagnosticOutcome.success);
+    await logger.flush();
+    final session = (await logger.readSessions()).single;
+    expect(store.uiTurn, isTrue);
+    expect(session.events, hasLength(202));
+    expect(session.damaged, isFalse);
+    expect(session.raw, store.sessions['large-log']);
+    expect(session.outcome, 'success');
+  });
+
   test('command、response和raw数组单行写入，空响应和失败保持区分且不改原文', () async {
     final logger = AppLogger(store: MemoryLogStore())..enabled = true;
     addTearDown(logger.close);
@@ -218,6 +239,34 @@ void main() {
     expect(controller.storageIssue, contains('读取或清理失败'));
   });
 
+  test('日志首批丢失后仍可从管理器查看并导出剩余的读卡事件', () async {
+    final store = _FailingStore();
+    final logger = AppLogger(store: store)..enabled = true;
+    addTearDown(logger.close);
+    final sink = logger.startSession('lost-start');
+    await logger.flush();
+    store.fail = false;
+    sink.event('card_info', data: {'cardName': '测试交通卡'});
+    sink.end(DiagnosticOutcome.partial);
+    await logger.flush();
+
+    final reopened = AppLogger(store: store);
+    addTearDown(reopened.close);
+    final exporter = _Exporter();
+    final controller = DiagnosticsController(reopened, exporter);
+    addTearDown(controller.dispose);
+    final sessions = await controller.sessions();
+    expect(sessions.map((s) => s.id), ['lost-start']);
+    expect(sessions.single.incomplete, isTrue);
+    expect(sessions.single.isScan, isTrue);
+    await controller.exportLog(sessionIds: {'lost-start'});
+    expect(controller.logExportFailed, isFalse);
+    final record = jsonDecode(exporter.content!)['sessions'].single;
+    expect(record['incomplete'], isTrue);
+    expect(record['cardInfo']['cardName'], '测试交通卡');
+    expect(record['rawJsonl'], store.sessions['lost-start']);
+  });
+
   test('保留期限和总量独立生效，清理只删除完整旧会话', () async {
     final dir = await Directory.systemTemp.createTemp('trafarch-diag-retain-');
     addTearDown(() => dir.delete(recursive: true));
@@ -278,6 +327,29 @@ void main() {
     expect(frozen.running, isTrue);
     await flushed;
     expect((await logger.readSessions()).single.events.last.type, 'second');
+  });
+
+  test('大日志经后台编码导出时保留完整事件和原始文本', () async {
+    final store = MemoryLogStore();
+    final logger = AppLogger(store: store)..enabled = true;
+    addTearDown(logger.close);
+    final sink = logger.startSession('large');
+    final raw = List.filled(512, 37);
+    for (var i = 0; i < 64; i++) {
+      sink.event('physical_frame', data: {'index': i, 'response': raw});
+    }
+    sink.end(DiagnosticOutcome.success);
+    await logger.flush();
+    final exporter = _Exporter();
+    final controller = DiagnosticsController(logger, exporter);
+    addTearDown(controller.dispose);
+    expect(store.sessions['large']!.length, greaterThan(64 * 1024));
+    await controller.exportLog(sessionIds: {'large'});
+    expect(controller.logExportFailed, isFalse);
+    final session = jsonDecode(exporter.content!)['sessions'].single;
+    expect(session['rawJsonl'], store.sessions['large']);
+    expect(session['events'], hasLength(66));
+    expect(session['events'][64]['data']['raw'], raw);
   });
 
   test('完整诊断保留原始证据和采集版本', () async {
@@ -392,5 +464,15 @@ class _Exporter implements LogExporter {
     name = fileName;
     this.content = content;
     return 'Download/$fileName';
+  }
+}
+
+class _ReadTurnStore extends MemoryLogStore {
+  bool uiTurn = false;
+
+  @override
+  Future<String> read(String id) {
+    Timer.run(() => uiTurn = true);
+    return super.read(id);
   }
 }

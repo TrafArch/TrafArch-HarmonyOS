@@ -90,7 +90,8 @@ void main() {
   testWidgets('settings keeps the 2.3 information architecture inline', (
     tester,
   ) async {
-    await mount(tester);
+    final links = <String>[];
+    await mount(tester, links: links);
     expect(find.text('样例管理'), findsNothing);
     expect(find.text('内置场景'), findsNothing);
     expect(find.text('恢复初始样例'), findsNothing);
@@ -107,7 +108,7 @@ void main() {
     for (final item in [
       '读卡与数据',
       '读取后自动保存',
-      '上海交通卡可透支余额',
+      '余额与透支额度',
       '知识库',
       '数据与备份',
       '导出卡片记录',
@@ -132,7 +133,36 @@ void main() {
       await reveal(item);
     }
     await reveal(AppInfo.copyright);
+    const filingLabel = 'ICP备案号：闽ICP备2026045944号-2A';
+    await reveal(filingLabel);
+    final filing = find.text(filingLabel);
+    expect(
+      tester.getTopLeft(filing).dy,
+      greaterThan(tester.getBottomLeft(find.text(AppInfo.copyright)).dy),
+    );
+    await tester.tap(filing);
+    await tester.pumpAndSettle();
+    expect(links, ['https://beian.miit.gov.cn/']);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('分别切换上海和八达通的额度显示，返回保留所选状态', (tester) async {
+    await mount(tester);
+    expect(find.text('上海交通卡可透支余额'), findsNothing);
+    await openSettingsRow(tester, '余额与透支额度');
+    final shanghai = find.widgetWithText(SwitchListTile, '上海交通卡可透支余额');
+    final octopus = find.widgetWithText(SwitchListTile, '八达通可透支余额');
+    await tester.tap(octopus);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(shanghai).value, isFalse);
+    expect(tester.widget<SwitchListTile>(octopus).value, isTrue);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await openSettingsRow(tester, '余额与透支额度');
+    expect(tester.widget<SwitchListTile>(octopus).value, isTrue);
+    await tester.tap(shanghai);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(octopus).value, isTrue);
   });
 
   testWidgets('data and backup rows export and preview imported files', (
@@ -329,6 +359,29 @@ void main() {
       // The license type is derived from the bundled text and linked.
       expect(find.text('MIT'), findsOneWidget);
       expect(find.text('许可证原文链接'), findsOneWidget);
+
+      final handle = find.byKey(const ValueKey('gallery-sheet-handle'));
+      final gesture = await tester.startGesture(tester.getCenter(handle));
+      for (var step = 1; step <= 3; step++) {
+        final elapsed = Duration(milliseconds: 100 * step);
+        await gesture.moveBy(const Offset(0, -75), timeStamp: elapsed);
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      final releasedAt = fraction();
+      expect(releasedAt, inExclusiveRange(.74, .9));
+      await gesture.up(timeStamp: const Duration(milliseconds: 450));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 65));
+      final settlingAt = fraction();
+      expect(settlingAt, inExclusiveRange(releasedAt, .9));
+      expect(settlingAt - releasedAt, greaterThan((.9 - releasedAt) / 4));
+      await tester.pumpAndSettle();
+      expect(fraction(), closeTo(.9, .01));
+
+      await tester.drag(handle, const Offset(0, 240));
+      await tester.pumpAndSettle();
+      expect(fraction(), closeTo(.57, .02));
 
       final scrollable = find.descendant(
         of: sheet,

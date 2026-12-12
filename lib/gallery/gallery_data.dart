@@ -39,8 +39,6 @@ class GalleryFaceCrop {
 /// A frozen design snapshot. This loader never opens production reference DBs.
 class GalleryData {
   GalleryData(this.json);
-  GalleryData.empty()
-    : json = const {'cards': [], 'trips': [], 'footprints': []};
   GalleryData.live()
     : json = {
         'cards': [
@@ -62,9 +60,7 @@ class GalleryData {
         'trips': <GalleryRecord>[],
         'ledgers': <String, dynamic>{},
         'raw': <String, dynamic>{},
-        'rawFields': <dynamic>[],
         'footprints': <GalleryRecord>[],
-        'palettes': <String, dynamic>{},
         'sources': <String>['全部来源'],
         'modes': <String>['全部方式'],
         'expertTabs': <String>['信息获取', '交通数据解析', 'APDU / Raw Data'],
@@ -118,8 +114,6 @@ class GalleryData {
   GalleryRecord get knowledge => json['knowledge'] as GalleryRecord;
   GalleryRecord get raw => json['raw'] as GalleryRecord;
   GalleryRecord get expert => json['expert'] as GalleryRecord;
-  GalleryRecord get palettes => json['palettes'] as GalleryRecord;
-
   List<GalleryScene> get scenes => (json['scenes'] as List)
       .map((row) => GalleryScene.fromList(row as List))
       .toList(growable: false);
@@ -164,6 +158,7 @@ class GalleryCard {
       tail = json['tail'] as String,
       pan = json['pan'] as String,
       rawBalance = json['balance'] as String,
+      octopusInclusiveBalanceMinor = null,
       city = json['city'] as String,
       type = json['type'] as String,
       valid = json['valid'] as String,
@@ -198,6 +193,7 @@ class GalleryCard {
     required this.tail,
     required this.pan,
     required this.rawBalance,
+    this.octopusInclusiveBalanceMinor,
     required this.city,
     required this.type,
     required this.valid,
@@ -206,9 +202,8 @@ class GalleryCard {
     required this.face,
     required this.applications,
     this.applicationNumbers = const {},
-    required String? currencyCode,
-  }) : _currencyCode = currencyCode,
-       _live = true,
+    required this._currencyCode,
+  }) : _live = true,
        detailCrop = const GalleryFaceCrop(),
        listCrop = const GalleryFaceCrop();
 
@@ -218,6 +213,7 @@ class GalleryCard {
   final String tail;
   final String pan;
   String rawBalance;
+  final int? octopusInclusiveBalanceMinor;
   final String city;
   final String type;
   final String valid;
@@ -248,6 +244,7 @@ class GalleryCard {
        tail = other.tail,
        pan = other.pan,
        rawBalance = other.rawBalance,
+       octopusInclusiveBalanceMinor = other.octopusInclusiveBalanceMinor,
        city = other.city,
        type = other.type,
        valid = other.valid,
@@ -262,6 +259,11 @@ class GalleryCard {
        listCrop = listCrop ?? other.listCrop,
        _currencyCode = other._currencyCode,
        _live = other._live;
+
+  String get validityLabel {
+    if (valid == '—') return '未知';
+    return RegExp(r'^\d{4}-\d{2}$').hasMatch(valid) ? '$valid（未记录日）' : valid;
+  }
 
   /// Display precision only; the original captured label remains unchanged.
   String get readDateLabel {
@@ -314,13 +316,15 @@ class GalleryCard {
 enum GalleryCurrency {
   cny(100, '元'),
   jpy(1, '日元'),
-  hkd(100, '港元');
+  hkd(100, '港元'),
+  mop(100, '澳门元');
 
   const GalleryCurrency(this.scale, this.unit);
   static GalleryCurrency? fromCode(String? code) => switch (code) {
     'CNY' => cny,
     'JPY' => jpy,
     'HKD' => hkd,
+    'MOP' => mop,
     _ => null,
   };
   final int scale;
@@ -330,6 +334,7 @@ enum GalleryCurrency {
     cny => '¥${formatGalleryMoney(amount)}',
     jpy => formatJpyAmount(amount),
     hkd => 'HK\$${formatGalleryMoney(amount)}',
+    mop => 'MOP\$${formatGalleryMoney(amount)}',
   };
 
   /// Only explicit debits in this sample's currency count as spending.
@@ -337,6 +342,7 @@ enum GalleryCurrency {
     final pattern = switch (this) {
       cny => r'^[−-]¥([\d,]+(?:\.\d{1,2})?)$',
       jpy => r'^[−-]([\d,]+) JPY$',
+      mop => r'^[−-]MOP\$([\d,]+(?:\.\d{1,2})?)$',
       hkd => r'^[−-]HK\$([\d,]+(?:\.\d{1,2})?)$',
     };
     final number = RegExp(pattern).firstMatch(value)?.group(1);

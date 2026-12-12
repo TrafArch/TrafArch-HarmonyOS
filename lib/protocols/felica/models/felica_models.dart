@@ -1,5 +1,6 @@
 library;
 
+import '../../octopus/octopus_balance.dart';
 import '../../transport/transport_failure.dart';
 import '../protocol/felica_frame_evidence.dart';
 import '../felica_hex.dart';
@@ -89,6 +90,7 @@ class FelicaWallet {
   final FelicaWalletKind kind;
   final String name;
   final int? balanceMinorUnits;
+  final OctopusPurseValue? octopusPurseValue;
   final String currency;
 
   /// 货币小数位（JPY = 0，HKD / CNY = 2）。
@@ -105,6 +107,7 @@ class FelicaWallet {
     this.kind = FelicaWalletKind.unknown,
     required this.name,
     this.balanceMinorUnits,
+    this.octopusPurseValue,
     required this.currency,
     this.fractionDigits = 0,
     this.readState = FelicaWalletReadState.notDetected,
@@ -118,7 +121,7 @@ class FelicaWallet {
 
   bool get hasBalance => balanceVerified;
 
-  /// 余额展示文本；未验证或缺失时返回 null（调用方显示占位文案）。
+  /// 余额展示文本；未确认卡类或缺失余额时，由调用方展示钱包备注。
   String? get balanceText {
     final value = balanceMinorUnits;
     if (!balanceVerified || value == null) return null;
@@ -158,6 +161,7 @@ class FelicaWallet {
     FelicaWalletKind? kind,
     String? name,
     int? balanceMinorUnits,
+    OctopusPurseValue? octopusPurseValue,
     String? currency,
     int? fractionDigits,
     FelicaWalletReadState? readState,
@@ -168,6 +172,7 @@ class FelicaWallet {
     kind: kind ?? this.kind,
     name: name ?? this.name,
     balanceMinorUnits: balanceMinorUnits ?? this.balanceMinorUnits,
+    octopusPurseValue: octopusPurseValue ?? this.octopusPurseValue,
     currency: currency ?? this.currency,
     fractionDigits: fractionDigits ?? this.fractionDigits,
     readState: readState ?? this.readState,
@@ -242,6 +247,7 @@ class FelicaScanResult {
 
   /// 产品类型；仅识别到 FeliCa 卡时为 [FelicaCardType.unknown]。
   final FelicaCardType cardProductType;
+  final OctopusPhysicalProfile octopusPhysicalProfile;
 
   final String? idm;
   final List<FelicaWallet> wallets;
@@ -269,6 +275,7 @@ class FelicaScanResult {
     required this.cardType,
     required this.displayName,
     this.cardProductType = FelicaCardType.unknown,
+    this.octopusPhysicalProfile = OctopusPhysicalProfile.unknown,
     this.idm,
     this.wallets = const [],
     this.transactions = const [],
@@ -335,6 +342,7 @@ class FelicaScanResult {
     cardType: cardType,
     displayName: displayName,
     cardProductType: cardProductType ?? this.cardProductType,
+    octopusPhysicalProfile: octopusPhysicalProfile,
     idm: idm,
     wallets: wallets ?? this.wallets,
     transactions: transactions ?? this.transactions,

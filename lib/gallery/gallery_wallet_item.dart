@@ -1,5 +1,23 @@
 part of 'gallery_app.dart';
 
+class _WalletDeparture {
+  _WalletDeparture(this.card, this.index, TickerProvider vsync)
+    : controller = AnimationController(
+        vsync: vsync,
+        duration: GalleryMotion.remove,
+        value: 1,
+      );
+
+  final GalleryCard card;
+  final int index;
+  final AnimationController controller;
+  late final Animation<double> progress = controller.drive(
+    CurveTween(curve: GalleryMotion.removalCurve.flipped),
+  );
+
+  void dispose() => controller.dispose();
+}
+
 /// One revealed action behind a swiped card. Actions never run on the swipe
 /// itself; the user must tap the revealed button.
 class _GallerySwipeAction {
@@ -259,7 +277,7 @@ class _GalleryWalletItemState extends State<_GalleryWalletItem>
     final tokens = Theme.of(context).extension<GalleryTokens>()!;
     return SizeTransition(
       sizeFactor: _sizeCurve,
-      axisAlignment: -1,
+      alignment: AlignmentDirectional.topStart,
       child: FadeTransition(
         opacity: _sizeCurve,
         child: Padding(

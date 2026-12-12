@@ -113,11 +113,18 @@ void main() {
         await tester.tap(find.byTooltip('${firstSavedCard.name} 管理'));
         await capture('$mode-card-menu');
         c.back();
+        c.showOverlay(GalleryOverlay.delete, card: firstSavedCard);
+        await capture('$mode-card-delete');
+        c.back();
         c.navigate(GalleryPage.trips);
         await capture('$mode-trips');
         final tripsScroll = tester
             .state<ScrollableState>(galleryVerticalScroll())
             .position;
+        tripsScroll.jumpTo(
+          (tripsScroll.maxScrollExtent - 120).clamp(0.0, double.infinity),
+        );
+        await capture('$mode-floating-navigation');
         tripsScroll.jumpTo(12);
         await capture('$mode-trips-contracting');
         tripsScroll.jumpTo(80);

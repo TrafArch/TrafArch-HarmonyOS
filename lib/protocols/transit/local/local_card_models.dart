@@ -26,7 +26,9 @@ class ApduRecord {
 
   /// Signed number of rides on a count-based record (CIKA or TFT DF 1002).
   int? tripDelta;
-  int balanceAfter = 0;
+  int? observedBalanceAfter;
+  int get balanceAfter => observedBalanceAfter ?? 0;
+  set balanceAfter(int value) => observedBalanceAfter = value;
   DateTime timestamp = DateTime.fromMillisecondsSinceEpoch(0);
   bool isMetro = false;
   bool isBus = false;
@@ -34,7 +36,6 @@ class ApduRecord {
   bool isOtherA = false;
   bool isOtherB = false;
   int cityCode = 0;
-  bool flagged = false;
   bool hasError = false;
   Uint8List? rawBody;
 
@@ -43,6 +44,9 @@ class ApduRecord {
   int statusCode = 0;
   int posType = 0;
   String? terminalHex;
+  /// Offline terminal identification captured after the NFC session.
+  int? terminalCarrier;
+  String? terminalStation;
   List<int>? identity;
   bool isTransfer = false;
 }
@@ -185,11 +189,6 @@ enum TripFile {
 class CardExtras {
   List<int>? dateRaw;
   int? amount;
-  int? bonus;
-  int? counter;
-  List<int>? recordBlob;
-  List<int>? lineCode;
-  bool lineDirection = false;
   final Map<String, Object?> slots = {};
 }
 

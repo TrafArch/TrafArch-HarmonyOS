@@ -2,17 +2,19 @@
 
 ## 鸿蒙宿主
 
-`lib/main.dart` → `HarmonyApp` → `GalleryApp(liveApp: AppDependencies)`；同意协议后由 `_GalleryLiveRead` 连接真实读卡、档案与参考数据，不加载样例。仓库根目录的 `entry/` 是唯一原生宿主，NFC 会话、文件导出、扫码与恢复通道均由 `entry/src/main/ets/platform/` 实现，详见[鸿蒙构建及已接入能力](HARMONY_FLUTTER.md)。系统 NFC 开关通过 `transit_card_analyzer/nfc_status` EventChannel 即时推送，首页与读卡失败态同步恢复。
+`lib/main.dart` → `HarmonyApp` → `GalleryApp(liveApp: AppDependencies)`；同意协议后由 `_GalleryLiveRead` 连接真实读卡、档案与参考数据，不加载样例。仓库根目录的 `entry/` 是唯一原生宿主，NFC 会话、文件导出和扫码通道由 `entry/src/main/ets/platform/` 实现，详见[鸿蒙构建及已接入能力](HARMONY_FLUTTER.md)。系统 NFC 开关通过 `transit_card_analyzer/nfc_status` EventChannel 即时推送，首页与读卡失败态同步恢复。
 
 ## 2.x 界面与实卡接入
 
-正式入口 `lib/main.dart` 与实卡测试入口 `lib/main_gallery.dart` 均使用 2.x 协议确认页，再由 `TransitCardAnalyzerApp` 以 `enableLiveBeta` 和 `initialLiveUi` 进入 2.x 实卡界面。1.x 通过设置手动启用，在本次运行中作为备用。切换前等待 NFC 关闭，两套界面共用同一个 `AppDependencies`。实卡测试入口关闭自动更新检查。`InternalPreviewApp` 与样例 fixtures 用于组件测试和设计回归。
+正式入口通过 `HarmonyApp` 确认协议，由 `TransitCardAnalyzerApp` 装配实卡组件和持久化偏好。`lib/main_gallery.dart` 与 `InternalPreviewApp` 用于独立样例和组件验证。
 
-2.x 的主题、四项导航和读取交互位于 `lib/gallery/`。实卡模式不加载 fixtures，而是通过 `_GalleryLiveRead` 适配真实 `AppDependencies`：订阅 `watchAllArchiveRows` 生成卡包和历史，把当前 `CardSessionSnapshot` 投影成原预览的首页、行程与专家记录，并把保存、改名、删除、冲突策略、导入导出、诊断和设置动作委托给既有业务层。专家的「交通数据解析」直接消费 1.x 同一套解析结果：余额、币种、卡种与机构字段并入固定展开的「交通应用信息」；0x1A 轨道／公交保留各自原有展开卡，全部 0x1E 记录合并到一张卡并按记录分组，交易明细也合并到一张卡并按交易分组，两类记录整体保持过程记录在前。CU 文件字段继续按 2.x 展开卡片展示。未知值不补猜。失败重读可在首页保留上次摘要，但本次行程和专家不展示旧证据；关闭失败、取消和迟到响应仍由现有会话屏障隔离。
+2.x 的主题、四项导航和读取交互位于 `lib/gallery/`。`_GalleryLiveRead` 连接实卡界面与 `AppDependencies`。首页首次启动时按需订阅档案。读卡或恢复现场后，`watchArchiveRowsForRead` 仅向界面返回当前指纹和行旅录应用证据匹配的档案。卡包通过 `watchWalletIndex` 读取排序和标识字段，已挂载的列表行另外读取展示所需的摘要和卡面。查看某张卡的详情时，`watchArchiveRowsForDetail` 加载所选卡及其配对档案。首页、行程和专家记录展示当前 `CardSessionSnapshot` 的投影。保存、改名、删除、冲突策略、导入导出、诊断和设置仍交给既有业务层。专家的「交通数据解析」直接消费业务层解析结果：余额、币种、卡种与机构字段并入固定展开的「交通应用信息」；0x1A 轨道／公交保留各自原有展开卡，全部 0x1E 记录合并到一张卡并按记录分组，交易明细也合并到一张卡并按交易分组，两类记录整体保持过程记录在前。CU 文件字段继续按 2.x 展开卡片展示。未知值不补猜。失败重读可在首页保留上次摘要，但本次行程和专家不展示旧证据；关闭失败、取消和迟到响应仍由现有会话屏障隔离。
 
 行程卡片的两端线路标识由 `gallery_rail_line_badge.dart` 统一显示。实时读取时，`gallery_live_read.dart` 把已确认的端点城市系统、城市代码和名称写入展示记录；历史快照仍从已保存的端点证据恢复，不在查看时重查数据库。线路外观优先读取 `assets/Line_Icon/icons.json` 指向的本地 SVG，目前已登记北京 `1000`、福州 `3910`、厦门 `3930` 和广州 `5810`；索引中的宽高必须与 SVG `viewBox` 一致，再由资源回归逐个校验。其次使用同一配置中的明确色号，再使用 `third_party/railmapgen_palette/tu_colors.json` 的离线 RMG Palette 色号，最后保留通用徽章。该文件包含固定版本的 RMG 中国大陆线路色，并通过 TU 城市编码映射供行程使用；当前没有 TU 编码映射的城市和线路仍按 RMG 城市 ID 与线路 ID 保留。Flutter 的 SVG 解析器不应用素材内部通过 `<style>` 类选择器声明的填充色，新增 SVG 必须先用 `dev/gallery/normalize_rail_line_svgs.py` 把简单 CSS 颜色转为内联属性，并以 `--check` 确认不存在 CSS 类着色。`dev/gallery/build_rail_line_palette.py` 只以固定版本 RMG 源目录和 TU/CU 包的只读连接生成色板，不修改发布数据库或 manifest；线路名会去除括号别名，同名线路通过明确 RMG 身份消歧，每个城市保留源色板 SHA256。RMG 数据及其 GPL v3 许可作为独立资源随应用许可列表登记。
 
-实卡卡包与详情沿用原预览的卡面、列表、统计和冻结交易组件，档案来源是 `SavedCard` 与 `ArchiveHistory` 投影。删除走现有确认流程，导出按当前卡或完整档案写入用户选择的 SAF 位置；消费统计按整数最小单位汇总明确的同币种扣款，CU 复用冻结金额与镜像过滤，不估算未知时间、币种或 Suica 余额差。业务设置同用 `SettingsController`，不写参考包或改档案 schema；卡面与排序持久化未接入。
+实卡卡包与详情沿用原预览的卡面、列表、统计和冻结交易组件，档案来源是 `SavedCard` 与 `ArchiveHistory` 投影。删除走现有确认流程，导出按当前卡或完整档案写入用户通过系统选择器指定的位置。消费统计按整数最小单位汇总明确的同币种扣款，同一份历史在详情内复用扣款投影。CU 复用冻结金额与镜像过滤，未知时间、币种和 Suica 余额差保留原义。行程按日期分组，同一组内的票据随滚动构建。业务设置使用 `SettingsController`。自定义卡面和裁切参数保存在应用私有目录，已持久化的卡面缓存最多保留 64 项、合计 16 MiB。手动排序在本次会话生效。
+
+交通联合消费统计沿用逐批次行程配对和跨批次合并结果。钱包明细之外的应用或过程记录有独立的扣款、币种与时间依据时，也可进入对应日期的统计。卡包详情和读卡后匹配档案时，大档案的 JSON 解码与行程整理交给后台 isolate。首页按本次快照、透支设置和配对的导入档案复用已整理的流水，后台结果仅应用到仍在查看的读取或卡片。
 
 专家页的“芯片提供机构”和“IC卡提供机构”由 `assets/data/card_provider_registry.json`
 提供名称。该 JSON 保留源工作簿 SHA256、149 条来源行和重复备案码；运行时由
@@ -21,18 +23,17 @@
 的 ATS 历史字节以 `4D 54` 开头，第 3–4 字节是芯片备案码，第 7–8 字节是 IC
 卡备案码。解析器兼容 PC/SC 的 `3B 8n 80 01` 封装，并校验历史字节长度和 TCK。
 `CardProviderResolver` 分别查表，明确提取但未收录的备案码显示为「未知（备案码）」，
-数据缺失或布局未识别时显示「未提供」。重复备案码列出所有匹配机构。1.x 专家
-「信息获取」使用字段行，2.x 使用同一套专家展开卡、字段行、间距和主题颜色。
+数据缺失或布局未识别时显示「未提供」。重复备案码列出所有匹配机构。专家页使用统一的展开卡、字段行、间距和主题颜色。
 
-两套 UI 共用 `QrReadContent`、`QrAcquisition` 与 `QrController`。`AppDependencies.runQrAcquisition` 先等待普通及八达通 NFC 会话关闭，并独占相机／相册获取；离开路由或内存恢复使在途结果失效。2.x 知识库以当前 `KnowledgeBase.packagePaths` 启动后台只读索引；已校验包的实例变更后废弃旧索引，独立预览加载器不参与实卡路径。2.x 的主要页、档案详情、扫码和设置映射为现有恢复路由；恢复只展示冻结读卡证据，不重查参考库或自动归档。诊断由既有 `DiagnosticsController` 写本机文件，反馈只打开用户主动选择的外部链接。
+扫码使用 `QrReadContent`、`QrAcquisition` 与 `QrController`。`AppDependencies.runQrAcquisition` 先等待读卡 NFC 会话关闭，并独占相机／相册获取；离开路由或内存恢复使在途结果失效。2.x 知识库以当前 `KnowledgeBase.packagePaths` 启动后台只读索引；已校验包的实例变更后废弃旧索引，独立预览加载器不参与实卡路径。2.x 的主要页、档案详情、扫码和设置映射为现有恢复路由；恢复只展示冻结读卡证据，不重查参考库或自动归档。诊断由既有 `DiagnosticsController` 写本机文件，反馈只打开用户主动选择的外部链接。
 
-`InternalPreviewApp` 承载样例模式：`GalleryApp` → `GalleryController` / `GalleryQrController` → 合成 fixtures，不连接真实读卡或档案。以下样例、模拟场景和设计回归说明只适用于该宿主的测试路径，不适用于 `lib/main_gallery.dart` 的实卡构建。
+`InternalPreviewApp` 承载样例模式：`GalleryApp` → `GalleryController` / `GalleryQrController` → 合成 fixtures，不连接真实读卡或档案。以下样例、模拟场景和设计回归说明只适用于该宿主的测试路径，正式实卡入口为 `lib/main.dart`。
 
-Gallery 的关于、问题反馈、致谢与开源许可为独立页面，仍使用 Gallery 主题和导航；许可按需读取 Flutter `LicenseRegistry`。公开联系地址集中在 `shared/app_support.dart`，现有设置页复用。`InternalPreviewApp` 仅注入用户点击时打开公开网页／邮件应用的回调：网页使用既有 `FeedbackBrowser`，邮箱使用 `url_launcher`。不自动访问外链，也不传递卡片、日志或档案数据。底栏共享一个 180ms 水平滑动胶囊，主页面按底栏顺序以 240ms 左右滑动，跨项直达目标。子页面、二维码获取视图与弹层由稳定标识的只读导航栈驱动真实 Navigator 路由，退出内容保留自身展示上下文并停止交互；专家页列表和横向页签使用稳定滚动标识。
+Gallery 的关于区内联在设置页，问题反馈使用独立页面，贡献者和许可详情使用半模态。许可按需读取 Flutter `LicenseRegistry`。公开联系地址集中在 `shared/app_support.dart`，现有设置页复用。`InternalPreviewApp` 仅注入用户点击时打开公开网页／邮件应用的回调：网页使用既有 `FeedbackBrowser`，邮箱使用 `url_launcher`。不自动访问外链，也不传递卡片、日志或档案数据。底栏共享一个 180ms 水平滑动胶囊，主页面按底栏顺序以 200ms 横向切换，跨项直达目标。子页面、二维码获取视图与弹层由稳定标识的只读导航栈驱动真实 Navigator 路由，退出内容保留自身展示上下文并停止交互；专家页列表和横向页签使用稳定滚动标识。
 
-Gallery 运行时样式由 GalleryPalette／GalleryTokens、GalleryTypography 和 GalleryCardFace 集中定义，不再消费冻结 fixtures 的旧配色；其资源和业务样例保持独立。真实莫奈仅通过 dynamic_color 1.9.x 的系统颜色通道读取，在前台恢复时刷新；主题逐色插值，首页 SVG 标志映射有效主题色，不接入业务数据库或 NFC。设计依据为根 design.md，长期偏好见 docs/DESIGN_MEMORY.md。
+Gallery 运行时样式由 GalleryPalette／GalleryTokens、GalleryTypography 和 GalleryCardFace 集中定义，不再消费冻结 fixtures 的旧配色；其资源和业务样例保持独立。真实莫奈仅通过 dynamic_color 1.9.x 的系统颜色通道读取，在前台恢复时刷新；全局主题一次性应用，首页 SVG 标志映射有效主题色，不接入业务数据库或 NFC。当前规则见 [2.x 设计规范](../design.md)，历次取舍见 [设计记忆](DESIGN_MEMORY.md)。
 
-主页面转场协调器只响应底栏点击，保留横向进入／退出、跨项直达与中途反向；正文横滑不再触发功能页切换。页面按稳定 key 构建并沿用 PageStorage，底栏胶囊保留平滑移动，专家内部标签只点击选择，其横向滚动独立消费手势。底栏、列表留白与提示条共用 GalleryNavigationLayout，从根 viewPadding／viewInsets 计算系统导航避让，键盘高度仍由 Scaffold 单独处理；两种底栏按钮行均在系统安全区之上。
+底栏点按或悬浮栏拖选提交后触发同级页面转场。正文组件各自处理横向手势。页面按稳定 key 构建并沿用 PageStorage，底栏胶囊保留平滑移动，专家内部标签只点击选择，其横向滚动独立消费手势。底栏、列表留白与提示条共用 GalleryNavigationLayout，从根 viewPadding／viewInsets 计算系统导航避让，键盘高度仍由 Scaffold 单独处理；两种底栏按钮行均在系统安全区之上。
 
 可见底栏目的地由 `GalleryController.visibleMainPages` 明确列出首页、行程、专家、卡包四项，不依赖枚举数量计算。足迹前端、主页面分类和冻结场景保留供内部预览，用户场景列表通过 `visibleScenes` 隐藏足迹，不提供设置开关。下沉选中指示器固定使用当前主题色，仅对 alpha 动画，避免透明黑颜色插值造成灰黑中间帧。
 
@@ -52,21 +53,15 @@ Android 版本码直接使用 pubspec 的构建号，`force-version-code-ignorin
 
 ## 八达通本地余额读取
 
-`AppDependencies` 组合 `OctopusBalanceController`、纯 Dart `OctopusBalanceReader` 与既有专用 `OctopusNfcChannel`。普通 `scanOnce()` 先完成识别和物理 NFC 关闭，识别到八达通后继续读港币余额；两个阶段共用 `scanning` 状态与首页同一个读取按钮。普通关闭失败保留基础信息并阻止后续会话。设置页不再提供官方联网开关或同意弹窗，旧的启用／同意设置不再参与读取；旧官方 OCAP、HTTP、登记和更新汇率运行代码已退役。
+逐应用探测的结果列表将八达通 FeliCa 排在交通联合前。NFC-F 通过 Polling 选择系统 `8008`（请求系统码），以该系统返回的 IDm 执行 Request System Code，再用 Read Without Encryption 读取服务 `0117` 的块 0。普通八达通只需 NFC-F。全国通同次读取保存两种应用的独立证据，香港账户使用 HKD，TU 交易及 TU 侧读到的金额使用 CNY。
 
-本地读取只使用两帧：Polling `8008`，然后 Read Without Encryption 服务 `0117`、块列表元素 `8000`。余额位于返回的 16 字节块字节 2..3，按 `(raw - 350) × 10` 得到港币分；不经过浮点、不发网络请求、不写卡。所有响应校验 LEN、响应码、每个应答的 IDm、状态字节与块数。
+Android 开始普通读卡时重新启动寻卡，同时轮询 NFC-A、B、F、V。系统先交付 ISO-DEP 时，先在该连接上完成逐应用探测，再尝试 NFC-F。先交付 NFC-F 时，先读取 FeliCa，发现八达通证据后再探测 ISO-DEP。组合全国通结果需要两侧产品证据相符，并重新发现起始接口核对其 UID。单侧成功的读数可独立保留。跨制式核对以一次只贴一张卡为前提；两张相同产品同时在场时，公开字段不足以唯一对应两侧卡号。
 
-余额读取成功后，本次 HKD 读数还会以 `VerifiedAccountBalance` 写入该次读取的档案快照，卡包与历史显示港币；TU 原始 `balanceFen` 与 CNY 币种保持不变。
+16 字节余额块的前四字节为大端无符号数，单位为 0.1 港元，包含可透支额度。原始整数乘 10 得含额度港仙数，减去已识别产品的额度后得净余额，允许为零或负数。卡面号位数不参与计算。系统号、IDm 厂商部分与 PMm 芯片型号的组合用于匹配已有实卡样本；芯片型号本身不编码租售属性。匹配不到卡类时保留含额度的金额，净余额及额度显示未确认。[Sony FeliCa 技术资料](https://www.sony.co.jp/en/Products/felica/business/tech-support/) · [实卡样本表](https://github.com/ry4000/ptdex#felicity-cards-felica)
 
-余额结果仅包含 HKD 最小货币单位、当前 NFC-F IDm 与读取时间。`AppDependencies.currentOctopusResult` 同时核对本次 `ScanPresentation` 和控制器结果对象。新普通扫描清除旧绑定；停止、切页、下一次扫描、销毁和内存恢复会作废在途请求。控制器先暂存余额，确认同一会话物理关闭后才发布；关闭失败保持 busy、保留关闭错误并阻止新会话，停止操作可重试关闭。取消期间的响应和关闭确认均不能恢复已作废结果。
+全国通实体卡为销售版，额度 HK$35。租用卡以 2017-10-01 为官方发行日期分界，此前 HK$35，当日起 HK$50。对已匹配为租用版但发行日期未知的卡，现按开发组指定的临时口径取 HK$50，等待后续讨论。这个数是按卡类推定的额度。[八达通种类](https://www.octopus.com.hk/en/consumer/customer-service/faq/get-your-octopus/octopus-types.html) · [全国通说明](https://www.octopus.com.hk/en/consumer/customer-service/faq/get-your-octopus/china-t-union.html)
 
-已有明确 `0x8008` NFC-F IDm 时，通过 `expectedCardIdm` 核对第二阶段，协议同时校验每个应答的 IDm。只有 TU 结果时，没有已验证的 TU 卡号与 NFC-F IDm 映射；此时组合显示依赖用户按提示保持同一张卡连续读取，不能宣称已完成跨接口身份验证。不会根据卡号格式猜测映射，也不会把 TU 金额换标签或用汇率倒算港币余额。
-
-余额控制器只允许结构有效的只读 NFC-F 命令：`0x8008` Polling、Request Service、Request Response、Read Without Encryption、Request System Code；禁止认证、写入及未知命令。请求发送前复制并冻结，防止排队期间变更。专用原生通道继续使用同一 sessionId、`frame` 参数、共享物理关闭屏障、500 ms presence-check 与受会话保护的 disable→enable 发现切换；不修改普通扫描或 Suica 读取。原生发现期限 55 秒、Dart 发现兜底 60 秒、余额操作上限 20 秒。
-
-诊断沿用既有本地开关及导出，只记录阶段、命令码、长度、耗时和白名单错误码；不记录余额、IDm、完整帧、异常原文或任何网络输入。日志异常不改变读卡或释放流程。
-
-首页「最近扫描」与行程顶部摘要使用相同 `octopusBalanceText`、`octopusReadNotice`。港币来自本次成功结果，括号内金额来自原始 TU 读取，如 `HK$50.00 (￥42.05)`；港币失败时明确保持未读取，TU 缺失时不补括号或零。行程即使没有记录也保留卡片摘要。所有汇率数值、更新按钮、独立在线面板与联网设置已移除；通用 FeliCa 摘要也不再渲染旧快照的汇率数值。旧档案、快照模型和数据库资产不改写。
+设置中的上海与八达通开关分别控制各自的余额显示。八达通快照保存含额度的原始整数及卡类依据，切换开关不改写快照；旧快照里的卡面号位数不再充当额度依据。TU 侧观察值和交易金额不参与港币净余额计算。
 
 ## 小窗与分屏布局
 
@@ -175,15 +170,17 @@ Suica 的公开 IDm 与卡面 IDi（例如 JE 开头编号）分开显示。卡�
 
 ## JSON 档案与文件交换
 
-`CardArchiveDocument` v1 是按卡片保存的完整 JSON 表示；数据库 v7 的 `archive_documents` 保存文档，原摘要、批次和观察时间表继续承担索引及事务写入。升级在同一事务内补齐旧档案，保留读取快照 v1/v2/v3 原文；文档格式版本、SQLite schema 与解析版本分别演进。旧调用方直接写索引时由触发器标记文档过期，仓库读取前事务刷新，保留导入行和未知扩展。
+`CardArchiveDocument` v1 是按卡片保存的完整 JSON 表示。自数据库 v7 起，`archive_documents` 保存文档，原摘要、批次和观察时间表承担索引及事务写入。升级在同一事务内补齐旧档案，保留读取快照 v1/v2/v3 原文。文档格式版本、SQLite schema 与解析版本分别演进。旧调用方直接写索引时由触发器标记文档过期，仓库读取前事务刷新，保留导入行和未知扩展。
 
-UI → `AppDependencies.archiveTransfer` → `ArchiveTransferController` → `CardRepository` / `ArchiveDocumentStore`（平台）负责导入导出。文件通道 `transit_card_analyzer/archive_documents` 的 `openJson` / `saveJson` 调用 Android SAF，读取和写入严格 UTF-8，32 MiB 上限；取消返回 null，错误不报告成功。应用关闭等待已开始的操作，选择器迟到结果不能启动导入。
+数据库 v8 持久化行旅录和本机 CU 的配对键，以及各自待核对的卡片 ID。持久触发器在档案写入的同一事务中维护这些状态，对独立 SQLite 连接的写入同样生效。旧库升级时登记已有 ID，首次发现 ISO-DEP 卡即可在射频通信期间处理待核对的行旅录证据，需要反向匹配时再处理 CU 捕获证据。已处理的卡在下次开库后直接复用结果，含行旅录来源的档案继续按导入方处理。开库只通过索引定位缺失或标脏的文档，完整备份仍使用原始档案 JSON。
+
+UI → `AppDependencies.archiveTransfer` → `ArchiveTransferController` → `CardRepository` / `ArchiveDocumentStore`（平台）负责导入导出。文件通道 `transit_card_analyzer/archive_documents` 调用系统文档选择器，支持 UTF-8 JSON 和行旅录 SQLite 导入，单个文件上限为 32 MiB。取消返回 null，错误向调用方报告。应用关闭等待已开始的操作，选择器迟到结果不能启动导入。导出在同一事务内按所选 ID 批量取完整 JSON，缺失或标脏的文档沿用档案修复流程。导入预览和确认分别批量核对卡片及批次归属，写入请求按 64 张卡分组并共用一个事务。大文件的 JSON 解码、记录投影与编码在后台 isolate 执行。
 
 完整备份以 `trafarch.archive` 封装完整卡片文档；字段导出使用独立 `trafarch.records` 平铺投影，不调用快照原文的 encode 来裁剪。TU/CU 各用冻结数据生成记录，只有已保存的确定关联才合并。字段文件导入在独立身份命名空间保存，不推断 NFC 身份、币种或缺失的字段。格式、字段和示例见 [JSON_ARCHIVE_FORMAT.md](JSON_ARCHIVE_FORMAT.md)。
 
 合并时被替换的原始摘要保存在 `retainedSummaries`，按稳定身份进入历史与字段导出投影，来源为 `imported_summary`；不写成 NFC 读取批次，也不作为余额来源的批次证明。摘要字段与其观察时间一起选取，完整导入显式写入 null 并同步观察时间索引，避免刷新复活旧币种或旧时钟。
 
-卡片列表与详情的 `ArchiveRecordCount` 复用 `projectArchiveRecords` 的去重记录行计数，不修改 `SavedCard.transactionCount`（最近一次交易文件观察数量）。计数包含 TU、CU、字段导入及保留摘要；上海 CU 镜像保留独立来源行，不等于票卡数量。旧数字摘要无明细时明确回退“最近读取交易”。`watchArchiveCardSummaries` 使用仓库单个 joined 订阅监听卡片与批次，在事务中批量读取文档与索引；clean 文档为权威，dirty 文档采用当前索引并保留 JSON 独有字段。每卡文档或输入投影错误只令该卡记录数待核实。列表 state 保存流，重建不重复订阅。
+卡片列表与详情的 `ArchiveRecordCount` 复用 `projectArchiveRecords` 的去重记录行计数，不修改 `SavedCard.transactionCount`（最近一次交易文件观察数量）。计数包含 TU、CU、字段导入及保留摘要；上海 CU 镜像保留独立来源行，不等于票卡数量。旧数字摘要无明细时明确回退“最近读取交易”。`watchArchiveCardSummaries` 监听卡片表和读取批次表的变动，在一个读事务中批量取档案文档。完整且干净的文档直接提供历史，只有缺少文档或标脏的卡需要再查询批次索引。标脏的文档仍提供 JSON 独有字段。每卡文档或输入投影错误只令该卡记录数待核实。列表 state 保存流，重建不重复订阅。
 
 日期：2026-10-21。批准设计见 `superpowers/specs/2026-10-20-project-refactor-design.md`，实施基线 `8a4818e7d4dc848432a3e39a69195255138a3b95`。本文件描述当前源码；更早的审计 / 合并报告是带日期的历史证据。
 
@@ -213,7 +210,7 @@ TU 1E 金额与记录余额默认按大端解析。v12 起，`TUnionProcessParse
 
 逐应用探测选中 TU 钱包后，行程分析按该应用 0x15 中的序列号识别上海产品，并兼容旧版上海解析器标识。缺少 TU 1E/1A 注解时，按流水中的上海本地终端查询 CU 2000 的线路和站点，行程城市使用 TU 2900，账本和余额取自 TU 钱包。方向推断来源 `shanghai-cu-ledger-inference` 随 v9 解析结果保存，详情明确显示。上海 TU 和 CU 的 `0x18` 可以保存同一条流水，CU 的 `0x06` 还会保留较早的充值。解析器用 23 字节钱包记录中的类型 `02` 确认充值。行程按完整原文、序号、金额、终端和卡内时钟核对不同文件的副本，每个来源文件独立计算出现次数。旧档案可以从保留的 CU 原文恢复金额方向，归档的原始内容保持可追溯。
 
-上海与哈尔滨双应用卡折叠同一笔 TU、CU 0x18 消费时，按原文、序号、金额、终端号和卡内时钟核实两侧记录。若 TU 没有可用的过程或终端地点证据，保留 CU 的运营分类、已匹配的线路站名及其文件来源。CU 受理地区码与 TU 城市码分别解释，终端匹配本身只提供地点和方式。
+上海、哈尔滨与杭州双应用卡折叠同一笔 TU、CU 0x18 消费时，按原文、序号、金额、终端号和卡内时钟核实两侧记录。杭州通（TU 发卡城市 3310）的 CU 0x1A 充值同样按完整 23 字节与同批 TU 钱包流水逐笔配对。重读时，如果 TU 流水已滚出，档案可沿用同一钱包内先前确认的配对，每次读取的 CU 文件都须能唯一定位该条原文。若 TU 没有可用的过程或终端地点证据，保留 CU 的运营分类、已匹配的线路站名及其文件来源。CU 受理地区码与 TU 城市码分别解释，终端匹配本身只提供地点和方式。
 
 独立单次公交须由同钱包、同批次的前后相邻物理槽形成局部余额闭合：前一完整行程的零金额进站余额减该行程扣款，必须等于其出站记录余额；该出站余额再减单次公交扣款，必须等于后一零金额进站的记录余额。单次记录原值须等于本次扣前或扣后值。仅有后一条锚不足以核实余额，因为充值可能不写入 1E。全部槽位须唯一可靠，所有区间均拒绝已知中间操作及同批次未知时间事件；受理城市可以不同，已确认数值冲突、未知币种及缺槽继续阻断。该结果仅为保存记录的局部闭合投影，不声称补齐卡片未保存的资金事件。原始记录余额保留，配对详情另外标注出站后余额。
 
@@ -276,7 +273,11 @@ Android targetSdk 保持 37，遵守 Android 15 起强制边到边显示的要�
 
 扫码页拥有外部 MobileScannerController，因此自行监听 WidgetsBinding 生命周期，将相机 stop/start 串行化，处理权限请求尚未结束时进入 inactive 的情况，失败后允许用户重试；窗口布局变化不重建相机控制器。预览比例和旋转交给现有 CameraX／mobile_scanner，NFC 通道与会话契约保持不变。模拟回归不能证明厂商内外屏、相机独占资源、物理 NFC 连接或系统强杀行为，仍需真机验收。
 
-2.x Gallery 使用独立 `GalleryWindow`，置于 MaterialApp.builder 的 Navigator／Overlay 外，复用 FoldableDisplayScope 过滤折痕。实体铰链分隔时选最大子屏，等面积优先左／上；通过 removeDisplayFeatures 调整 Insets 后显式更新 MediaQuery.size，背景保持全窗口主题色。标题和正文限宽 720dp，悬浮导航 320dp、下沉按钮区域 720dp，不引入双栏。布局缩放保持 GalleryController 和路由身份；展示层锚点注册表按布局、滚动和窗口指标变化重测，GalleryRouteEntry 的可选 anchorId 连接真实触发器，原 anchor 仅为无触发器样例提供回退。Flutter embedding 已合并 captionBar 到系统安全区，不新增原生桥接；Gallery 仍为隔离样例，不改变 NFC、相机或进程恢复政策。相关行为与尺寸回归见 gallery_window_layout_test。
+2.x 使用 `GalleryWindow`，在 MaterialApp.builder 的 Navigator／Overlay 外复用 `FoldableDisplayScope` 过滤普通折痕。实体铰链分隔时选最大子屏，等面积优先左、上。`removeDisplayFeatures` 调整 Insets 后显式更新 `MediaQuery.size`。
+
+活动子屏扣除稳定安全区后，宽至少 840dp 且高至少 480dp 时启用左侧 Rail。Rail 与 Gallery 内层 Navigator 并排，弹层的面板和遮罩由内容窗格承载。贡献者、许可详情和行程详情在满足各自宽度预算时使用右侧抽屉，缩窗时共用同一弹层的内容和滚动状态。标题与正文在内容窗格内居中限宽 720dp。 [大屏布局](design/adaptive/02-layout.md) · [弹层规则](design/adaptive/05-modal.md)
+
+布局缩放保持 `GalleryController` 和路由身份。展示层锚点注册表按布局、滚动和窗口指标变化重测。`GalleryRouteEntry.anchorId` 连接真实触发器，样例可回退到 `anchor`。Android captionBar 的 Insets 由 Flutter embedding 注入系统安全区。回归覆盖见 `gallery_window_layout_test.dart` 与 `gallery_adaptive_modal_test.dart`。
 
 规范来源：
 - https://www.itgsa.com/documents/5242001394058240
@@ -311,7 +312,7 @@ flowchart TD
 
 ## 采集和取消
 
-Android 通过独立的 `transit_card_analyzer/nfc_status` 事件通道发布 NFC 适配器状态。`AppDependencies` 持有订阅，两套首页共享同一状态。关闭 NFC 会取消正在等待或读取的会话；重新开启后发起的新读取仍等待旧会话释放。
+鸿蒙通过 `transit_card_analyzer/nfc_status` 事件通道发布 NFC 适配器状态，由 `AppDependencies` 订阅。关闭 NFC 会取消正在等待或读取的会话；重新开启后发起的新读取仍等待旧会话释放。
 
 ScanController 在发现标签前分配 UUID，并把它传到 ISO-DEP / NFC-F 通道。每个异步完成重新核对当前代次；旧结果不能更新新读取。物理指令和响应在采集边界保存不可变副本，后续 APDU 拼接不替代原始帧。原生返回的非空 sessionId 必须匹配。
 
@@ -327,13 +328,17 @@ TU 1E 的 mode 05 成功响应可能只是文件前缀。平铺 48 字节响应�
 
 传输失败是 `TransportFailure`；只在平台层把准确的原生异常类映射为卡片离场，通用 TRANSCEIVE_FAILED 保持未知。FeliCa 保留已读取数据、服务访问结果和终止失败；不发明未公开服务。
 
-ISO-DEP 入口由 `CardReadCoordinator` 调用 `LocalCardReader.scan()`。每个已知交通应用分别记录未探测、选择拒绝、已确认、读取成功、部分读取或失败。岭南通先后独立选择 PAY.APPY 与 PAY.TICL，身份文件被拒时仍尝试读取钱包，兼容选过其他目录就锁定本地钱包的卡。TU 与 CU、交通联合电子现金、澳门通、深圳通、武汉通、北京以及苏州和天府通随后按各自的选择条件读取。北京 DF 1001 只选择一次，依据根目录文件区分已知布局；MOT.BMAC001 作为独立命名应用探测，原样保留 03 文件第 1 槽。武汉通资料文件缺失时仍选择 AP1.WHCTC，余额只从选中后的钱包读取。一次选中或读全其他钱包不会跳过后续独立应用；终止性传输错误停止发送后续指令。
+ISO-DEP 入口由 `CardReadCoordinator` 调用 `LocalCardReader.scan()`。每张卡先后探测岭南通 PAY.APPY、PAY.TICL，再探测澳门通、深圳通、武汉通、北京 DF 1001、MOT.BMAC001、苏州市民卡、苏州计次和天府通。最后三个应用依次是 CU、交通联合电子现金和 TU 电子钱包。每个应用各自记录选择和读取结果，选中应用或收到卡片拒绝状态后都继续探测下一项。遇到终止性传输错误时保留已读资料，余下应用标记为未探测。
 
-`TuCuWalletScan` 先读 TU 电子钱包 010105 的身份、余额和 18 文件，随后实际选择 CU。CU 支持带 Le 与无 Le 的选择变体。在继续读取 TU 1A、1E 前必须重新选择原 TU 钱包。CU 选择拒绝时仍恢复 TU，终止性错误时直接发布已读前缀。上海、哈尔滨与青岛均走这一顺序；产品名、已保存的 parserId 和展示设置不控制通信。CU 独立探测 18、10、1A、06、19，结合文件、长度与交易类型解码；原始 SFI、物理槽位和不确定的字段保留在本应用内。两个余额选择子有冲突时保留原文，余额待定。
+岭南通的两个应用放在最前，兼容选择其他目录后会锁定本地钱包的卡。身份文件被拒时仍尝试读取钱包。北京 DF 1001 只选择一次，依据根目录文件区分已知布局。MOT.BMAC001 独立探测，原样保留 03 文件第 1 槽。武汉通资料文件缺失时仍选择 AP1.WHCTC，余额只从选中后的钱包读取。
+
+`TuCuWalletScan` 在 CU 应用内采集公共资料、余额及 18、10、1A、06、19 文件。CU 支持带 Le 与无 Le 的选择变体。独立探测电子现金后，选中 TU 电子钱包，一次连续读取身份、余额、交易和 1A、1E 过程记录。随后使用本次 TU 已读资料离线核对 CU 公共身份及重复流水，保留原始文件与槽位。CU 两个余额选择子有冲突时保留原文，余额待定。TU、CU 均有有效钱包资料时，主卡沿用 TU，另列 CU 余额与流水。
 
 CU 的实时行程、档案详情与恢复现场通过 `cu_trip_presenter.dart` 适配共用的 `TripCardsView`、票据式 `TripEntryCard` 和详情弹层，来源按 CU 实际文件筛选，方式采用已解码的运营分类或唯一匹配类别；充值进入按时间排列的交易历史，未知方式保留「其他」筛选。金额展示沿用 Trip Reader 1.7.17 的可追踪规则：金额字段字节 07-09 按卡内分解释，消费为负、充值为正；字节 06 仍包含在四字节原字段中，详情完整保留 `amountHex`、`amountRaw` 与解释依据，不从余额反推交易金额。琴岛通 CU 0x19 的进、出站时刻分别唯一对应同批 0x18 钱包流水，且符合顺序与票价规则时，两个界面都按同一条已验证关联展示一趟地铁。站名缺失时显示「站点未记录」。其他缺少方向证据的 CU 消费保持独立事件。票卡显示交易金额，但行程后余额保持未知。详情保留线路站点编码、HEX、异常与全部保存来源。日期使用 CU 捕获的 UTC+08 卡内时钟，不随手机时区换日；实时 CU 补齐卡名、卡号、当前余额与可见记录数摘要。异地标识只比较 CU 命名空间内的发卡地区与受理地区，历史要求每份来源均能独立核实；上海双应用的镜像折叠继续保留。CU 筛选以独立恢复键保存，不改变快照、解析版本或数据库。
 
-苏州市民卡（`SUXIN.DDF01`）在逐应用探测中选择成功后，先用默认 PIN `123456` 执行 VERIFY（`00 20 00 00 03 12 34 56`），再读取受保护文件；VERIFY 被拒时应用不标记为已确认。应用从 `0x15` 分别提取原始卡号、卡面显示号、发卡日期和有效期。钱包余额与 `0x18` 流水独立记录读取结果。卡片返回 `6982` 时保留相应文件的拒绝状态及已读资料。余额查询被拒时，余额显示为未知。`0x19` 首条 50 字节记录独立于钱包余额读取。按 Trip Reader 1.7.17-cn 的苏州字段布局，偏移 8 起的 4 字节依次以 6、4、5、5、6、6 位表示自 2000 年起的年、月、日、时、分、秒（UTC+08:00），偏移 38 为所属自然月的地铁优惠累计次数。卡内时间有效时展示月份与次数，含零次。苏州计次应用 `SZPK_ZYY` 独立确认应用、余次与有效期。天府通主应用读取钱包及交易、月统计，1002 子目录独立保存计次和流水。相同 SFI 在不同目录可有不同单位，计次记录与金额分开。各应用只读取可以直接访问的文件。
+苏州市民卡（`SUXIN.DDF01`）在逐应用探测中选择成功后，先用默认 PIN `123456` 执行 VERIFY（`00 20 00 00 03 12 34 56`），再读取受保护文件；VERIFY 被拒时应用不标记为已确认。应用从 `0x15` 分别提取原始卡号、卡面显示号、发卡日期和有效期。钱包余额与 `0x18` 流水独立记录读取结果。卡片返回 `6982` 时保留相应文件的拒绝状态及已读资料。余额查询被拒时，余额显示为未知。`0x19` 首条 50 字节记录独立于钱包余额读取。按 Trip Reader 1.7.17-cn 的苏州字段布局，偏移 8 起的 4 字节依次以 6、4、5、5、6、6 位表示自 2000 年起的年、月、日、时、分、秒（UTC+08:00），偏移 38 为所属自然月的地铁优惠累计次数。卡内时间有效时展示月份与次数，含零次。苏州计次应用 `SZPK_ZYY` 独立确认应用、余次与有效期。各应用只读取可以直接访问的文件。
+
+天府通（TFT）主应用读取钱包余额、以分计的交易，以及 `0x1A` 第 2 条记录中的成都地铁优惠统计（月、累计使用金额和次数）。选中 `1002` 后，按月份读取次卡余次和以次计的流水。两个目录分别去重，逐条保留物理 APDU。按读卡识途 1.7.17-cn 的 `C0304d.m789e`，六字节终端精确命中成都 BRT 表 `M0.b.a` 时识别为快速公交。该表收录于 TU 库的 `6510`，天府通本地受理城市代码为 `6100`。其余终端按本地载体前缀查询，仍未命中时只有次卡目录可归为公交。交易时间按 UTC+08:00 解码，档案保存读取时解析的终端类型和站名。
 
 CU 从同一会话收集到零金额与正金额的消费时，可核对 19 文件槽 3／7 的时钟。只有布局、时间、交易序号和槽位均能互相验证时才附加进出站方向。原始记录始终保留，主卡身份、余额或其他应用的字段不能补齐缺失的证据。
 
@@ -348,9 +353,13 @@ CU 从同一会话收集到零金额与正金额的消费时，可核对 19 文�
 
 ## 参考数据和档案
 
+行旅录导入经系统文档选择器读取 SQLite 备份。SQLite 输入以只读方式打开临时副本，按 `cards.card_id → card_app.app_id → raw_records / transactions_archive` 归档。卡号、钱包余额和读取时间保留在原应用行，`read_at=0` 表示无读取时间，`resolved_date` 仅提供归档日期。选择弹窗为当前备份建立来源归属与目标名称索引，来源与目标列表各自按视口构建。未更改选择时沿用首次匹配结果。确认时批量复核所选档案，原资料保存在档案文档中，经同一事务提交。地点匹配复用当前 TU/CU 参考数据，保留匹配依据、原值及参考包版本。卡包可重新解析行旅录档案。导入和重解析沿应用行及其公共信息、管理信息和余额响应重建卡片资料，再用 TA 卡种目录与发卡机构数据识别。应用资料的派生结果随档案文档保存，保留行旅录原值和既有本机读卡摘要。
+
 发布包在构建时完成来源合并，运行时校验 manifest、大小、SHA256、元数据和必需列，并按内容哈希文件名安装、以只读模式打开。TU / CU 分别加载，任一失败不会阻断另一包。TU 与 CU 的城市命名空间独立，CU 受约束规则必须有对应上下文。歧义、未知、不可用分别表达。
 
-档案有自己的数据库与生命周期。采集时上下文、余额观察、原始帧、解析版本、参考包版本和逐记录来源一起存入快照；展示层的记录抑制不决定归档。`ArchiveHistory` 同时服务详情与导出，不读取当前贴卡对象来补旧档案。时间 / 币种未知显式保留，详见 `MIGRATION.md`。
+档案有自己的数据库与生命周期。采集时上下文、余额观察、原始帧、解析版本、参考包版本和逐记录来源一起存入快照；展示层的记录抑制不决定归档。`ArchiveHistory` 同时服务详情与导出，不读取当前贴卡对象来补旧档案。时间 / 币种未知显式保留，详见 [卡片 JSON 格式](JSON_ARCHIVE_FORMAT.md)。
+
+档案数据库 schema 8 在一次事务中建立身份配对键、待更新表、触发器和索引。已有卡片的配对键在首次相关查询中从原始证据生成，保存、导入、删除和撤销与派生状态一并提交。完整 JSON 备份恢复时会从卡片文档重建配对键。
 
 已保存行程通过 `ArchiveHistory.projectRecords` 从每个 `ArchiveBatchEvidence` 的原始快照独立投影，匹配时保留同批次的每个记录路径。`ArchiveTripProjection.journeys` 只合并已经在各自批次内完成验证的展示结果，`TripCardsView.projectedJourneys` 消费此结果后不再调用配对器。聚合记录与计数仍沿用精确历史身份，避免旧的可变 1A、展示关联或余额捕获干扰新批次的唯一性。跨批展示身份由完整交易／1E 原码及原始字段、钱包和时钟上下文构成；可变 1A 只按原码重新核实本侧字段，不借另一侧、站名或数组位置判断身份。每批余额仍使用其原捕获解释，跨批合并不重新推导金额或余额；重复候选和已知冲突不择新覆盖。全部来源及原始详情继续保留，JSON、数据库结构与解析版本不变。
 
@@ -358,11 +367,13 @@ CU 在 v3 快照扩展 `cuProjection` 中保存独立记录与捕获时的匹配
 
 ## CDN 更新契约
 
-`features/updates` 的 `UpdateService` 由 `AppDependencies` 装配。正式入口的 `UpdatePrompt` 在首帧后检查一次，2.x 与 1.x 切换共用检查结果，启动提示在单次运行中最多显示一次。配置 `--dart-define=UPDATE_MANIFEST_URL=https://cdn.example.com/manifest.json` 时，两套界面的关于区域均可手动检查更新。当前 build 使用打包前从 pubspec 同步的 AppInfo，测试可注入 build 与获取函数。Debug / Profile / Release 打包成功后，pubspec 自动预留下一个构建号，AppInfo 保留产物实际使用的构建号；repairBuild 同样自增，普通测试、静态检查和 dry-run 不自增。整数 build 严格大于当前值才提示，version 仅展示；下载经 url_launcher 外部浏览器，不安装、不自动下载参考库。
+`features/updates` 的 `UpdateService` 由 `AppDependencies` 装配。正式入口的 `UpdatePrompt` 在首帧后检查一次，启动提示在单次运行中最多显示一次。配置 `--dart-define=UPDATE_MANIFEST_URL=https://cdn.example.com/manifest.json` 时，设置页的关于区域可手动检查更新。当前 build 来自已安装 HAP，测试可注入 build 与获取函数。HAP 构建验证成功后为下次构建预留版本码。整数 build 严格大于当前值才提示，version 仅展示；下载经 url_launcher 外部浏览器，不安装、不自动下载参考库。
 
 manifest v1 必须含 `format_version: 1` 和 `app: {build: 整数, version: 字符串, notes: 字符串, download_url: HTTPS}`。可选 `references` 对象以 `TU` / `CU` 为键，每项为 `{url: HTTPS, package: {...}}`；package 原样复制离线 CLI 发布的 reference_manifest.json 对应包条目（file、sha256、bytes、content_version、tables）。HTTPS 禁止凭据、片段和所有重定向；连接超时 10 秒，总下载超时 30 秒，manifest 上限 256 KiB，单库上限 128 MiB。只请求 CDN 公共内容，无用户数据上传；CDN 仍能看到通常的网络连接信息。SHA256 校验完整性，不替代 CDN 发布端的可信性管理。
 
-显式调用 `references.installUpdate('TU' 或 'CU', manifest.references[protocol]!)` 才下载并安装单库，可注入 fetch。复用 ReferencePackage 完整校验，并检查 KnowledgeBase.load 的 loadIssues 后才激活。并发安装拒绝；成功包和每协议独立的 JSON 激活记录存入应用支持目录 trafarch_reference_updates，临时激活记录写完后 rename 替换。启动独立验证激活包，坏包回退内置；失败不切换当前 KnowledgeBase。旧 KnowledgeBase 保留至控制器 dispose，避免 ScanPresentation 引用失效；代价是会话内多次更新占用额外句柄和空间，目前不自动清理历史哈希包。reference_user.sqlite 与档案库不属于此更新接口。
+显式调用 `references.installUpdate('TU' 或 'CU', manifest.references[protocol]!)` 才下载并安装单库，可注入 fetch。复用 ReferencePackage 完整校验，并检查 KnowledgeBase.load 的 loadIssues 后才激活。并发安装拒绝；成功包和每协议独立的 JSON 激活记录存入应用支持目录 trafarch_reference_updates，临时激活记录写完后 rename 替换。启动独立验证激活包，坏包回退内置；失败不切换当前 KnowledgeBase。旧 KnowledgeBase 保留至控制器 dispose，供 ScanPresentation 继续查询。
+
+冷启动时，控制器成功恢复激活记录并完整载入知识库后，清理 `trafarch_reference` 和 `trafarch_suica_reference` 目录中按协议与 SHA256 命名的历史运行副本。当前包、内置回退包及正在安装或查询的副本均予保留。恢复或加载异常时推迟清理。下载原件、用户站点、旧迁移源和卡片档案各自在独立目录或文件中保存。
 
 ## 所有权与失败
 
@@ -382,4 +393,4 @@ manifest v1 必须含 `format_version: 1` 和 `app: {build: 整数, version: 字
 
 `AppLogger` → `LogStore` 串行保存到应用文档目录 `trafarch_diagnostics_v1/<sessionId>.<segment>.jsonl`，无需数据库或索引迁移。默认 200 ms／32 KiB 分批刷新，错误、结束、导出和后台切换时刷新；内存写入队列上限 1 MiB，单会话上限 8 MiB，超限保留缺失标记。文件以批次边界在约 1 MiB 分段，按完整会话执行总量 20 MiB、30 次、7 天保留；正在记录或仍有排队写入的会话受保护。异常末行可损坏但完整前缀保留，缺开始、缺结束、序号间隙和持久化故障均不得报告为完整。批量写入无法保证进程被强杀时最后一批不丢失。
 
-记录默认关闭，设置初始化先于用户扫描；中途关闭以 recordingStopped 结束持久化记录，再开启不补写缺失开头。仅新增 scan 读卡会话，不再写入二维码、设置开关或归档等应用操作日志；旧 application 文件保留但不列入管理和导出；应用退出等待已接受的扫描及档案操作后刷新日志。`DiagnosticsController` 在串行队列内冻结所选会话边界，通过现有 `saveToDownloads(fileName, content)` 通道导出标准 `.json` 文件，Android MediaStore 标注为 `application/json`。导出封装为 `format: trafarch.diagnostic_export`、`version: 3`、`kind: full`、`exportedAt` 与 `sessions` 数组；完整诊断每会话包含截止序号、完整性、`events` 数组及 `rawJsonl` 原始字符串。command／raw 字节数组与 response 字段对象在单行内编码，其他 JSON 结构保持缩进；完整事件保留原时区和未知字段，损坏尾行只进入原始字符串，不破坏外层 JSON。异常原文与原始通信只进入完整诊断；旧 `app_log.txt` 以 `legacyText` 保存原文，只有用户显式清理才删除。全部诊断留在本机，不自动上传。
+记录默认关闭，设置初始化先于用户扫描；中途关闭以 recordingStopped 结束持久化记录，再开启不补写缺失开头。仅新增 scan 读卡会话，不再写入二维码、设置开关或归档等应用操作日志；旧 application 文件保留但不列入管理和导出；应用退出等待已接受的扫描及档案操作后刷新日志。`DiagnosticsController` 在串行队列内冻结所选会话边界，通过 `saveFile(fileName, content)` 打开系统选择器保存标准 `.json` 文件。导出封装为 `format: trafarch.diagnostic_export`、`version: 3`、`kind: full`、`exportedAt` 与 `sessions` 数组；完整诊断每会话包含截止序号、完整性、`events` 数组及 `rawJsonl` 原始字符串。command／raw 字节数组与 response 字段对象在单行内编码，其他 JSON 结构保持缩进；完整事件保留原时区和未知字段，损坏尾行只进入原始字符串，不破坏外层 JSON。异常原文与原始通信只进入完整诊断；旧 `app_log.txt` 以 `legacyText` 保存原文，只有用户显式清理才删除。全部诊断留在本机，不自动上传。

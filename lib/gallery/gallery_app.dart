@@ -1,9 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show File;
+import 'dart:typed_data' show Uint16List;
+import 'dart:ui' as ui show FrameInfo, VertexMode, Vertices;
 import 'dart:math' as math;
 import 'dart:ui'
-    show ImageFilter, ImageByteFormat, Size, instantiateImageCodec, lerpDouble;
+    show
+        ImageDescriptor,
+        ImmutableBuffer,
+        ImageFilter,
+        ImageByteFormat,
+        Size,
+        lerpDouble;
 
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
@@ -17,26 +25,35 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../app/app_info.dart';
 import '../app/app_dependencies.dart';
-import '../app/beta_ui_scope.dart';
+import '../features/archive/application/archive_card_expiry.dart';
 import '../features/archive/application/archive_history.dart';
+import '../features/archive/application/tu_reader_card_info.dart';
+import '../features/archive/application/tu_reader_import.dart';
+import '../features/archive/application/tu_reader_location.dart';
+import '../features/archive/data/tu_reader_backup.dart';
 import '../features/archive/application/archive_record_count.dart';
 import '../features/archive/application/cu_archive_projection.dart';
 import '../features/archive/application/suica_archive_projection.dart';
 import '../features/archive/data/app_database.dart';
 import '../features/archive/data/card_repository.dart';
+import '../features/archive/domain/archive_balance.dart';
+import '../features/archive/domain/archive_export_options.dart';
 import '../features/archive/domain/card_name_extension.dart';
 import '../features/archive/domain/card_session_snapshot.dart';
 import '../features/archive/domain/card_types.dart';
+import '../features/archive/domain/pending_card_save.dart';
 import '../features/archive/domain/suica_archive_identity.dart';
 import '../features/archive/domain/suica_manual_number.dart';
 import '../features/archive/presentation/archive_balance_display.dart';
+import '../protocols/transit/local/cards/macau_pass_card.dart';
 import '../features/archive/presentation/archive_trip_presenter.dart';
 import '../features/archive/presentation/shanghai_archive_mirrored_records.dart';
 import '../features/archive/presentation/archive_transfer_dialogs.dart';
-import '../features/expert/expert_page.dart';
 import '../features/expert/expert_formatters.dart';
 import '../features/home/presentation/result_labels.dart';
 import '../features/qr/presentation/jt_t1179_qr_display.dart';
+import '../features/qr/presentation/qr_validity_view.dart';
+import '../protocols/transit/qr/jt_t1179_qr_parser.dart';
 import '../features/qr/presentation/qr_acquire.dart';
 import '../features/recovery/recovery_state.dart';
 import '../features/reference_data/data/city_union_lookup_rules.dart';
@@ -52,7 +69,7 @@ import '../features/trips/journey_presentation.dart';
 import '../features/trips/local_card_trip_presenter.dart';
 import '../features/trips/trip_filters.dart';
 import '../features/trips/trip_entry_presenter.dart';
-import '../features/trips/trip_cards_view.dart';
+import '../features/trips/trip_card_presentation.dart';
 import '../features/updates/update_prompt.dart';
 import '../features/updates/update_service.dart';
 import '../platform/browser/feedback_browser.dart';
@@ -70,6 +87,7 @@ import '../shared/presentation/application_evidence_panel.dart';
 import '../shared/domain/archive_conflict_policy.dart';
 import 'gallery_controller.dart';
 import 'gallery_balance_presentation.dart';
+import 'gallery_chart_palette.dart';
 import 'gallery_color_engine.dart';
 import 'gallery_contributors.dart';
 import 'gallery_data.dart';
@@ -80,6 +98,7 @@ import 'gallery_preferences.dart';
 import 'gallery_feedback.dart';
 import 'gallery_knowledge_index.dart';
 import 'gallery_motion.dart';
+import 'gallery_popup.dart';
 import 'gallery_rail_line_catalog.dart';
 import 'gallery_spending.dart';
 import 'gallery_archive_spending.dart';
@@ -90,13 +109,18 @@ part 'gallery_rail_line_badge.dart';
 part 'gallery_inspection.dart';
 part 'gallery_knowledge_search.dart';
 part 'gallery_overlays.dart';
+part 'gallery_modal.dart';
+part 'gallery_trip_detail.dart';
 part 'gallery_information.dart';
 part 'gallery_navigation.dart';
+part 'gallery_adaptive_navigation.dart';
+part 'gallery_sidebar_glance.dart';
 part 'gallery_navigation_item.dart';
 part 'gallery_read_prompt.dart';
 part 'gallery_wallet_item.dart';
 part 'gallery_detail.dart';
 part 'gallery_face_crop.dart';
+part 'gallery_card_scrim.dart';
 part 'gallery_live_read.dart';
 part 'gallery_live_archive.dart';
 part 'gallery_live_knowledge.dart';
@@ -104,15 +128,21 @@ part 'gallery_live_knowledge.dart';
 SystemUiOverlayStyle _gallerySystemOverlayStyle(
   GalleryTokens tokens,
   Color navigationSurface,
-) => (tokens.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
-    .copyWith(
-      statusBarColor: Colors.transparent,
-      systemNavigationBarColor: navigationSurface,
-      systemNavigationBarDividerColor: Colors.transparent,
-      systemNavigationBarIconBrightness: tokens.dark
-          ? Brightness.light
-          : Brightness.dark,
-    );
+) {
+  final canvasIsDark = tokens.canvas.computeLuminance() < .179;
+  final navIsDark = navigationSurface.computeLuminance() < .179;
+  final style = canvasIsDark
+      ? SystemUiOverlayStyle.light
+      : SystemUiOverlayStyle.dark;
+  return style.copyWith(
+    statusBarColor: Colors.transparent,
+    systemNavigationBarColor: navigationSurface,
+    systemNavigationBarDividerColor: Colors.transparent,
+    systemNavigationBarIconBrightness: navIsDark
+        ? Brightness.light
+        : Brightness.dark,
+  );
+}
 
 class GalleryApp extends StatefulWidget {
   const GalleryApp({
@@ -120,7 +150,7 @@ class GalleryApp extends StatefulWidget {
     this.controller,
     this.liveApp,
     this.claimStartupUpdatePrompt,
-    this.onDisableBeta,
+    this.now = DateTime.now,
     this.openWebLink,
     this.openEmail,
     this.preferences,
@@ -129,8 +159,8 @@ class GalleryApp extends StatefulWidget {
   }) : assert(liveApp == null || controller == null);
   final GalleryController? controller;
   final AppDependencies? liveApp;
+  final DateTime Function() now;
   final bool Function()? claimStartupUpdatePrompt;
-  final VoidCallback? onDisableBeta;
   final Future<void> Function(Uri)? openWebLink;
   final Future<bool> Function(String)? openEmail;
   final GalleryPreferences? preferences;
@@ -148,7 +178,7 @@ class _GalleryAppState extends State<GalleryApp> {
   _GalleryLiveRead? _liveRead;
   late final GalleryPreferences _preferences;
   late final AppLifecycleListener _systemColorLifecycle;
-  Color? _systemMonetSeed;
+  GalleryMonetColors? _systemMonet;
   int _systemColorRequest = 0;
   final _appearance = _GalleryAppearance();
   final _rootBackStack = _GalleryBackStack();
@@ -207,20 +237,18 @@ class _GalleryAppState extends State<GalleryApp> {
     _railLineCatalog = widget.railLineCatalog == null
         ? GalleryRailLineCatalog.load(rootBundle)
         : Future.value(widget.railLineCatalog);
-    _systemColorLifecycle = AppLifecycleListener(onResume: _refreshSystemMonet);
+    _systemColorLifecycle = AppLifecycleListener(
+      onResume: () {
+        _liveRead?.refreshCalendarDay();
+        unawaited(_refreshSystemMonet());
+      },
+    );
     unawaited(_refreshSystemMonet());
     _preferences = widget.preferences ?? GalleryPreferences();
     if (widget.liveApp case final app?) {
       final controller = _owned = GalleryController(GalleryData.live());
-      _liveRead = _GalleryLiveRead(
-        app,
-        controller,
-        _preferences.restoreFaceImages,
-      );
-      // Keep the live shell available while app-private image storage resolves.
-      // A slow or temporarily unavailable filesystem must not block tab startup.
+      _liveRead = _GalleryLiveRead(app, controller, widget.now);
       _ready = Future.value(controller);
-      unawaited(_restoreFaceImages(controller));
       return;
     }
     _ready = widget.controller != null
@@ -231,37 +259,29 @@ class _GalleryAppState extends State<GalleryApp> {
               controller.dispose();
             } else {
               _owned = controller;
-              unawaited(_restoreFaceImages(controller));
             }
             return controller;
           });
-    if (widget.controller != null && widget.preferences != null) {
-      unawaited(_restoreFaceImages(widget.controller!));
-    }
-  }
-
-  Future<GalleryController> _restoreFaceImages(
-    GalleryController controller,
-  ) async {
-    await _preferences.restoreFaceImages(controller.cards);
-    if (mounted) controller.notifyListeners();
-    return controller;
   }
 
   Future<void> _refreshSystemMonet() async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     final request = ++_systemColorRequest;
-    Color? seed;
+    GalleryMonetColors? monet;
     try {
-      final argb = (await DynamicColorPlugin.getCorePalette())?.primary.get(40);
-      if (argb != null && (argb & 0xff000000) == 0xff000000) {
-        seed = Color(argb);
+      final palette = await DynamicColorPlugin.getCorePalette();
+      if (palette != null) {
+        monet = galleryMonetColors(
+          palette.primary,
+          palette.secondary,
+          palette.tertiary,
+        );
       }
     } on PlatformException {
-      seed = null;
+      monet = null;
     }
-    if (mounted && request == _systemColorRequest && seed != _systemMonetSeed) {
-      setState(() => _systemMonetSeed = seed);
+    if (mounted && request == _systemColorRequest && monet != _systemMonet) {
+      setState(() => _systemMonet = monet);
     }
   }
 
@@ -301,7 +321,7 @@ class _GalleryAppState extends State<GalleryApp> {
             child: AnimatedBuilder(
               animation: c,
               builder: (context, _) {
-                final monetSeed = c.monet ? _systemMonetSeed : null;
+                final monet = c.monet ? _systemMonet : null;
                 final home = _GalleryLiveScope(
                   notifier: _liveRead,
                   child: _GalleryNavigator(
@@ -310,7 +330,6 @@ class _GalleryAppState extends State<GalleryApp> {
                     preferences: _preferences,
                     rootBackStack: _rootBackStack,
                     loadKnowledge: _loadKnowledge,
-                    onDisableBeta: widget.onDisableBeta,
                     openWebLink: widget.openWebLink,
                     openEmail: widget.openEmail,
                   ),
@@ -325,39 +344,45 @@ class _GalleryAppState extends State<GalleryApp> {
                   supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
                   localizationsDelegates: GlobalMaterialLocalizations.delegates,
                   themeMode: c.themeMode,
-                  // Switching brightness repaints the whole 2.x tree. Material's
-                  // animated theme cross-fade rebuilds every themed widget on each
-                  // frame, which is what dropped frames in settings; apply the new
-                  // semantic colours in one frame instead. Layout, state, scroll
-                  // offsets and inputs are untouched, and reduce-motion users see
-                  // the same instant result.
                   themeAnimationDuration: Duration.zero,
                   themeAnimationCurve: GalleryMotion.standard,
-                  theme: _appearance.theme(c, false, monetSeed),
-                  darkTheme: _appearance.theme(c, true, monetSeed),
-                  builder: (context, child) {
-                    final tokens = Theme.of(context)
-                        .extension<GalleryTokens>()!;
-                    return AnnotatedRegion<SystemUiOverlayStyle>(
-                      value: _gallerySystemOverlayStyle(
-                        tokens,
-                        c.docked && c.isMainPage
-                            ? tokens.dockedNavigationSurface
-                            : tokens.canvas,
-                      ),
-                      child: ColoredBox(
-                        color: tokens.canvas,
-                        child: GalleryWindow(
-                          child: GalleryFeedbackHost(
-                            key: ValueKey(c.generation),
-                            mainPage: c.isMainPage,
-                            docked: c.docked,
-                            child: child!,
+                  theme: _appearance.theme(c, false, monet),
+                  darkTheme: _appearance.theme(c, true, monet),
+                  highContrastTheme: _appearance.theme(
+                    c,
+                    false,
+                    monet,
+                    highContrast: true,
+                  ),
+                  highContrastDarkTheme: _appearance.theme(
+                    c,
+                    true,
+                    monet,
+                    highContrast: true,
+                  ),
+                  builder: (context, child) => GalleryThemeTransition(
+                    builder: (tokens, child) =>
+                        AnnotatedRegion<SystemUiOverlayStyle>(
+                          value: _gallerySystemOverlayStyle(
+                            tokens,
+                            c.docked && c.isMainPage
+                                ? tokens.dockedNavigationSurface
+                                : tokens.canvas,
+                          ),
+                          child: ColoredBox(
+                            color: tokens.canvas,
+                            child: GalleryWindow(
+                              child: GalleryFeedbackHost(
+                                key: ValueKey(c.generation),
+                                mainPage: c.isMainPage,
+                                docked: c.docked,
+                                child: child,
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    );
-                  },
+                    child: child!,
+                  ),
                   home: updates != null && claimStartupUpdate != null
                       ? UpdatePrompt(
                           service: updates,
@@ -375,22 +400,33 @@ class _GalleryAppState extends State<GalleryApp> {
   );
 }
 
-/// Theme inputs are stable between notifications, so the same [ThemeData]
-/// instance is reused. MaterialApp animates a cross-fade whenever the incoming
-/// theme differs; a fresh instance per notification restarts that fade and
-/// rebuilds every Theme-dependent widget on each frame of a transition.
+/// Cache the four MaterialApp themes for the active source. Controller updates
+/// then reuse the same tokens and cannot start a new colour transition.
 class _GalleryAppearance {
-  final _themes = <(int, bool, String, Color?), ThemeData>{};
+  (String, GalleryMonetColors?)? _source;
+  final _themes = <(bool, bool), ThemeData>{};
 
-  ThemeData theme(GalleryController controller, bool dark, Color? monetSeed) {
-    final palette = controller.monet ? 'blue' : controller.palette;
+  ThemeData theme(
+    GalleryController controller,
+    bool dark,
+    GalleryMonetColors? monet, {
+    bool highContrast = false,
+  }) {
+    final palette = controller.monet
+        ? GalleryThemeSpec.indigo.id
+        : controller.palette;
+    final source = (palette, monet);
+    if (source != _source) {
+      _themes.clear();
+      _source = source;
+    }
     return _themes.putIfAbsent(
-      (identityHashCode(controller.data), dark, palette, monetSeed),
-      () => GalleryTokens.from(
-        controller.data,
-        dark,
+      (dark, highContrast),
+      () => GalleryTokens.forPalette(
         palette,
-        monetSeed: monetSeed,
+        dark: dark,
+        monet: monet,
+        highContrast: highContrast,
       ).theme(),
     );
   }
@@ -402,27 +438,28 @@ class _GalleryView extends StatefulWidget {
     required this.controller,
     required this.entry,
     required this.preferences,
+    required this.navigationRevision,
     required this.anchors,
     required this.loadKnowledge,
     this.visible = true,
-    this.onDisableBeta,
     this.openWebLink,
     this.openEmail,
   });
   final GalleryController controller;
   final GalleryRouteEntry entry;
   final GalleryPreferences preferences;
+  final (int, int) Function() navigationRevision;
   final _GalleryAnchorRegistry anchors;
   final Future<GalleryKnowledgeIndex> Function() loadKnowledge;
   final bool visible;
-  final VoidCallback? onDisableBeta;
   final Future<void> Function(Uri)? openWebLink;
   final Future<bool> Function(String)? openEmail;
   @override
   State<_GalleryView> createState() => _GalleryViewState();
 }
 
-class _GalleryViewState extends State<_GalleryView> {
+class _GalleryViewState extends State<_GalleryView>
+    with TickerProviderStateMixin {
   GalleryController get c => widget.controller;
   GalleryTokens get t => Theme.of(context).extension<GalleryTokens>()!;
   GalleryRouteEntry get _entry => widget.entry;
@@ -430,10 +467,14 @@ class _GalleryViewState extends State<_GalleryView> {
       _buildingMainPage ??
       (_entry.kind == GalleryRouteKind.main ? c.mainPage : _entry.page);
   GalleryPage? _buildingMainPage;
-  GalleryNavigationLayout get _navLayout =>
-      GalleryNavigationLayout(MediaQuery.of(context), docked: c.docked);
+  GalleryNavigationLayout get _navLayout => GalleryNavigationLayout(
+    MediaQuery.of(context),
+    docked: c.docked,
+    sideRail: _GalleryRailScope.activeOf(context),
+  );
 
   Widget _mainPage(GalleryPage page) {
+    if (page != GalleryPage.cards) _previousWalletCards = null;
     _buildingMainPage = page;
     try {
       return _page(page);
@@ -448,6 +489,17 @@ class _GalleryViewState extends State<_GalleryView> {
     orElse: () => c.current,
   );
   GalleryPreferences get _preferences => widget.preferences;
+  GalleryPage? _faceReadPage;
+  var _faceReadAttempts = Expando<int>();
+
+  void _restorePageFace(GalleryCard card, GalleryPage page) {
+    if (page == _faceReadPage) {
+      unawaited(
+        _preferences.restoreFaceImage(card, attempts: _faceReadAttempts),
+      );
+    }
+  }
+
   PageStorageBucket _bucket = PageStorageBucket();
   int _generation = -1;
   final _menuRoot = GlobalKey();
@@ -460,10 +512,13 @@ class _GalleryViewState extends State<_GalleryView> {
   bool _confirmingCardDeletion = false;
   String? _faceImageError;
   Widget? _cachedLayout;
-  Set<String>? _walletCardIds;
-  final Set<String> _walletArrivals = {};
+  GalleryTokens? _layoutTokens;
+  List<GalleryCard>? _previousWalletCards;
+  String? _walletArrival;
+  final _walletDepartures = <String, _WalletDeparture>{};
   GallerySpendingSelection _spendingSelection =
       const GallerySpendingSelection.all();
+  final _archiveSpending = GalleryArchiveSpendingCache();
   Future<GalleryKnowledgeIndex>? _liveKnowledgeBrowse;
   KnowledgeBase? _browsedKnowledge;
 
@@ -475,8 +530,16 @@ class _GalleryViewState extends State<_GalleryView> {
 
   @override
   void dispose() {
+    _clearWalletDepartures();
     _knowledgeScroll.dispose();
     super.dispose();
+  }
+
+  void _finishWalletDeparture(_WalletDeparture departure) {
+    final id = departure.card.id;
+    if (!mounted || !identical(_walletDepartures[id], departure)) return;
+    setState(() => _walletDepartures.remove(id));
+    departure.dispose();
   }
 
   void _updateDetail(VoidCallback update) => setState(update);
@@ -507,39 +570,31 @@ class _GalleryViewState extends State<_GalleryView> {
       _faceImageError = null;
     });
     try {
-      final path = await pickQrImageFromGallery();
+      const maxBytes = 20 * 1024 * 1024;
+      final path = await pickQrImageFromGallery(maxBytes: maxBytes);
       if (path == null || !active()) return;
       final file = File(path);
-      if (await file.length() > 20 * 1024 * 1024) {
-        if (active()) setState(() => _faceImageError = '图片过大，请选择小于 20 MB 的图片');
+      if (await file.length() > maxBytes) {
+        if (active()) {
+          setState(() => _faceImageError = '图片过大，请选择不超过 20 MiB 的图片');
+        }
         return;
       }
-      final codec = await instantiateImageCodec(
-        await file.readAsBytes(),
-        targetWidth: 1200,
-        allowUpscaling: false,
-      );
+      final frame = await _decodeFaceImage(file);
       try {
-        final frame = await codec.getNextFrame();
-        try {
-          final data = await frame.image.toByteData(
-            format: ImageByteFormat.png,
+        final data = await frame.image.toByteData(format: ImageByteFormat.png);
+        if (data != null && active()) {
+          // The native picker clears its previous cache on each selection.
+          // The bytes stay in a crop session until the sheet's 完成 commits
+          // them (spec 2.4 §8.2).
+          c.beginFaceCrop(
+            card.id,
+            data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+            Size(frame.image.width.toDouble(), frame.image.height.toDouble()),
           );
-          if (data != null && active()) {
-            // The native picker clears its previous cache on each selection.
-            // The bytes stay in a crop session until the sheet's 完成 commits
-            // them (spec 2.4 §8.2).
-            c.beginFaceCrop(
-              card.id,
-              data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-              Size(frame.image.width.toDouble(), frame.image.height.toDouble()),
-            );
-          }
-        } finally {
-          frame.image.dispose();
         }
       } finally {
-        codec.dispose();
+        frame.image.dispose();
       }
     } on MissingPluginException {
       if (active()) {
@@ -547,11 +602,48 @@ class _GalleryViewState extends State<_GalleryView> {
       }
     } on TimeoutException {
       if (active()) setState(() => _faceImageError = '相册选择超时，请重试');
+    } on PlatformException catch (error) {
+      if (active()) {
+        setState(
+          () => _faceImageError = error.code == 'IMAGE_TOO_LARGE'
+              ? '图片过大，请选择不超过 20 MiB 的图片'
+              : '无法读取所选图片，请选择其他图片重试',
+        );
+      }
     } catch (_) {
       if (active()) setState(() => _faceImageError = '无法读取所选图片，请选择其他图片重试');
     } finally {
       if (replacingInEditor) c.removeListener(observeEditor);
       if (mounted) setState(() => _pickingFaceImage = false);
+    }
+  }
+
+  Future<ui.FrameInfo> _decodeFaceImage(File file) async {
+    final buffer = await ImmutableBuffer.fromUint8List(
+      await file.readAsBytes(),
+    );
+    try {
+      final descriptor = await ImageDescriptor.encoded(buffer);
+      try {
+        const longestEdge = 1200;
+        final scale = math.min(
+          1.0,
+          longestEdge / math.max(descriptor.width, descriptor.height),
+        );
+        final codec = await descriptor.instantiateCodec(
+          targetWidth: math.max(1, (descriptor.width * scale).round()),
+          targetHeight: math.max(1, (descriptor.height * scale).round()),
+        );
+        try {
+          return await codec.getNextFrame();
+        } finally {
+          codec.dispose();
+        }
+      } finally {
+        descriptor.dispose();
+      }
+    } finally {
+      buffer.dispose();
     }
   }
 
@@ -679,16 +771,29 @@ class _GalleryViewState extends State<_GalleryView> {
     reduceMotion: _reduceMotion,
   );
 
-  Widget _expandArrow(bool open, {double size = 18}) => AnimatedRotation(
+  Widget _expandArrow(bool open) => AnimatedRotation(
     turns: open ? .5 : 0,
     duration: GalleryMotion.duration(context, GalleryMotion.arrow),
     curve: GalleryMotion.standard,
-    child: Icon(Icons.keyboard_arrow_down_rounded, size: size),
+    child: const Icon(Icons.keyboard_arrow_down_rounded, size: 18),
   );
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.visible && _cachedLayout != null) return _cachedLayout!;
+    final tokens = t;
+    final page = widget.visible ? _viewPage : null;
+    if (page != _faceReadPage) {
+      _faceReadPage = page;
+      _faceReadAttempts = Expando<int>();
+    }
+    // A covered route can be painted again during predictive back before the
+    // controller marks it visible. Keep its cached layout on the current theme.
+    if (!widget.visible &&
+        identical(_layoutTokens, tokens) &&
+        _cachedLayout != null) {
+      return _cachedLayout!;
+    }
+    _layoutTokens = tokens;
     return _cachedLayout = _buildLayout(context);
   }
 
@@ -696,10 +801,24 @@ class _GalleryViewState extends State<_GalleryView> {
     if (_generation != c.generation) {
       _generation = c.generation;
       _bucket = PageStorageBucket();
+      _previousWalletCards = null;
+      _walletArrival = null;
+      _clearWalletDepartures();
     }
     widget.anchors.scheduleMeasure();
+    if (widget.visible &&
+        (_entry.overlay == GalleryOverlay.face ||
+            _viewPage == GalleryPage.detail)) {
+      final card = _selectedCard;
+      if (card.id == _entry.cardId) {
+        _restorePageFace(card, _viewPage);
+      }
+    }
     if (_entry.overlay != null) {
-      final sheet = _entry.overlay!.isBottomSheet;
+      final sheet = _GalleryModalLayout.resolve(
+        context,
+        _entry.overlay!,
+      ).isSheet;
       return AnnotatedRegion<SystemUiOverlayStyle>(
         value: _gallerySystemOverlayStyle(t, sheet ? t.raised : t.canvas),
         child: Padding(
@@ -720,7 +839,9 @@ class _GalleryViewState extends State<_GalleryView> {
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: _gallerySystemOverlayStyle(
         t,
-        c.docked && _isMain ? t.dockedNavigationSurface : t.canvas,
+        c.docked && _isMain && !_GalleryRailScope.activeOf(context)
+            ? t.dockedNavigationSurface
+            : t.canvas,
       ),
       child: Shortcuts(
         shortcuts: const {
@@ -795,7 +916,7 @@ class _GalleryViewState extends State<_GalleryView> {
                                     ),
                             ),
                           ),
-                          if (_isMain)
+                          if (_isMain && !_GalleryRailScope.activeOf(context))
                             Align(
                               alignment: Alignment.bottomCenter,
                               child: RepaintBoundary(
@@ -846,6 +967,7 @@ class _GalleryViewState extends State<_GalleryView> {
       GalleryPage.footprints => _footprints(),
       GalleryPage.detail => _detail(),
       GalleryPage.settings => _settings(),
+      GalleryPage.overdraftSettings => _overdraftSettings(),
       GalleryPage.knowledge => _knowledge(),
       GalleryPage.knowledgeSearch => _GalleryKnowledgeSearch(
         load: widget.loadKnowledge,
@@ -864,7 +986,6 @@ class _GalleryViewState extends State<_GalleryView> {
   Widget _list(
     List<Widget> children, {
     String? id,
-    double? bottom,
     String? positionId,
     Widget? leadingSliver,
   }) {
@@ -875,10 +996,9 @@ class _GalleryViewState extends State<_GalleryView> {
       16,
       6,
       16,
-      bottom ??
-          (_isMain
-              ? _navLayout.listBottom
-              : 30 + MediaQuery.paddingOf(context).bottom),
+      _isMain
+          ? _navLayout.listBottom
+          : 30 + MediaQuery.paddingOf(context).bottom,
     );
     if (positionId != null) {
       return _GalleryTabbedList(

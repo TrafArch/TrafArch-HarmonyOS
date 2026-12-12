@@ -1,4 +1,4 @@
-﻿name: transit_card_analyzer
+name: transit_card_analyzer
 description: "TrafArch - NFC 交通卡读取与分析"
 publish_to: 'none'
 version: 2.0.0+2227
@@ -16,13 +16,12 @@ dependencies:
   # 提供的 ColorScheme 与项目仍在使用的内置 flutter/material 类型不兼容；
   # 锁定 1.9.x（最后的内置 Material 版本），待项目整体迁移 material_ui 后再升。
   dynamic_color: ^1.9.0
+  material_color_utilities: ^0.13.0
   path_provider: ^2.1.6
   flutter_floating_bottom_bar: ^3.0.1
   mobile_scanner: ^7.5.0
   # 调用系统默认浏览器/外部应用打开链接（QQ 加群跳转）
   url_launcher: ^6.3.3
-  # 应用内打开 QQ 加群页；反馈问卷使用 Edge / Chrome Custom Tabs
-  webview_flutter: ^4.14.1
   # 纯 Dart 二维码解码（ZXing 移植）：MLKit 不可用（无 Google Play 服务 / 无法联网）时的兜底
   zxing2: ^0.2.4
 
@@ -32,11 +31,11 @@ dependencies:
   drift_flutter: ^0.3.1
   # 项目自有只读参考包：SHA256 校验及 SQLite 点查
   crypto: ^3.0.8
-  sqlite3: ^3.8.0
+  sqlite3: ^3.9.3
   # 卡片档案 ID 生成
   uuid: ^4.4.0
   # 本地城市地铁标志（SVG，保留原色和渐变）
-  flutter_svg: 2.4.0
+  flutter_svg: 2.5.1
 
 dev_dependencies:
   flutter_test:

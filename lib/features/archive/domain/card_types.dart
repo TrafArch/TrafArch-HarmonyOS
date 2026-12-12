@@ -6,6 +6,7 @@ import '../../../protocols/transit/local/local_card_models.dart'
 abstract final class CardTypes {
   /// User-imported selected JSON fields, with no implied NFC capture evidence.
   static const String importedJson = 'imported_json';
+  static const String importedTuReader = 'imported_tu_reader';
 
   /// 交通联合电子钱包（JT/T 978.2）。
   static const String chinaTunion = 'china_tunion';
@@ -15,6 +16,7 @@ abstract final class CardTypes {
 
   /// 八达通-全国通卡（交通联合版，由卡种目录细化识别）。
   static const String octopusTunion = 'octopus_tunion';
+  static const String octopus = 'octopus';
 
   /// 地区产品名仅供识别与展示，TU、CU 仍是独立读取的应用。
   static const String shanghaiTransitUnion = 'shanghai_transit_union';
@@ -54,9 +56,11 @@ abstract final class CardTypes {
 /// 「未识别交通卡」，不猜测具体卡名。
 String cardTypeLabel(String cardType) => switch (cardType) {
   CardTypes.importedJson => 'JSON 导入记录',
+  CardTypes.importedTuReader => 'TU-Reader 行旅录',
   CardTypes.chinaTunion => '交通联合卡',
   CardTypes.cityUnion => '城市一卡通',
   CardTypes.octopusTunion => '八达通全国通卡',
+  CardTypes.octopus => '八达通卡（FeliCa）',
   CardTypes.shanghaiTransitUnion => '上海交通卡（交通联合版）',
   CardTypes.harbinTransitUnion => '哈尔滨城市通（交通联合版）',
   CardTypes.lingnanTong => '岭南通',

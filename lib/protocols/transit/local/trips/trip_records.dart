@@ -2,6 +2,7 @@ library;
 
 import 'dart:typed_data';
 
+import '../../../bytes.dart';
 import '../../tunion/tunion_codec.dart';
 import '../apdu_exchange.dart';
 import '../local_card_models.dart';
@@ -34,7 +35,7 @@ class TripRecordReader {
       if (r == null) continue;
       if (!force &&
           lastIdentityIndex >= 0 &&
-          _sameBytes(records[lastIdentityIndex].identity!, r.identity!)) {
+          bytesEqual(records[lastIdentityIndex].rawBody!, r.rawBody!)) {
         continue;
       }
       lastIdentityIndex = records.length;
@@ -54,7 +55,14 @@ class TripRecordReader {
   }) {
     if (body.length != 23) return null;
     final type = body[9];
-    final time = TUnionCodec.parseBcdDateTime(body.sublist(16, 23));
+    final time = TUnionCodec.parseBcdDateTime(
+      body.sublist(16, 23),
+      utcOffsetMinutes: info.timezoneOffsetMinutes == 0
+          ? null
+          : info.timezoneOffsetMinutes,
+    );
+    // TFT's auxiliary files use the date to distinguish live ledger slots.
+    if (info.isTFT && time == null && file != TripFile.metro) return null;
     if (time == null &&
         (type == 0 || type == 0xFF) &&
         (file == TripFile.metro ||
@@ -85,19 +93,10 @@ class TripRecordReader {
     } else {
       record.balanceDelta = delta;
     }
-    if (time != null) {
-      record.timestamp = info.timezoneOffsetMinutes == 0
-          ? time
-          : DateTime.utc(
-              time.year,
-              time.month,
-              time.day,
-              time.hour,
-              time.minute,
-              time.second,
-            ).subtract(Duration(minutes: info.timezoneOffsetMinutes)).toLocal();
-    }
-    if (TUnionCodec.isBcdByte(body[10]) && TUnionCodec.isBcdByte(body[11])) {
+    if (time != null) record.timestamp = time;
+    if (!info.isTFT &&
+        TUnionCodec.isBcdByte(body[10]) &&
+        TUnionCodec.isBcdByte(body[11])) {
       record.cityCode = TUnionCodec.bcdToInt(body.sublist(10, 12));
     }
     if (!info.isSuzhou && !info.isTFT) {
@@ -126,13 +125,5 @@ class TripRecordReader {
       running -= r.balanceDelta;
       if (r.cityCode == info.cityCode) info.lastSeenRecordIndex = i;
     }
-  }
-
-  static bool _sameBytes(List<int> a, List<int> b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if ((a[i] & 0xFF) != (b[i] & 0xFF)) return false;
-    }
-    return true;
   }
 }

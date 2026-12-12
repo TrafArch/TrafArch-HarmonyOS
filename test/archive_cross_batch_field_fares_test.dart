@@ -1,0 +1,181 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:transit_card_analyzer/features/archive/application/archive_history.dart';
+import 'package:transit_card_analyzer/features/archive/domain/archive_export_options.dart';
+import 'package:transit_card_analyzer/features/archive/domain/card_session_snapshot.dart';
+import 'package:transit_card_analyzer/features/transit_analysis/tunion_analysis_models.dart';
+import 'package:transit_card_analyzer/gallery/gallery_archive_spending.dart';
+import 'package:transit_card_analyzer/protocols/transit/tunion/tunion_models.dart';
+import 'package:transit_card_analyzer/protocols/transit/tunion/tunion_trip_matcher.dart';
+
+import 'support/archive_field_round_trip.dart';
+
+void main() {
+  final moment = DateTime.utc(2026, 10, 2, 8);
+  const terminal = '000102030405';
+  const applicationRaw = '01020304';
+  final rail = TransitRecord(
+    statusCode: 2,
+    exitTime: moment,
+    exitAmountFen: 300,
+    exitTerminalId: terminal,
+    rawHex: applicationRaw,
+  );
+  final debit = TransitTrip(
+    time: moment,
+    amountFen: 300,
+    overdraftLimitFen: 0,
+    isConsume: true,
+    typeName: '消费',
+    rideStatusName: '出站',
+    terminalId: terminal,
+    sequence: 1,
+    displayApplicationKey: tunionDisplayKey(
+      '1A-rail-false',
+      moment,
+      terminal,
+      applicationRaw,
+    ),
+  );
+  String snapshot(int count, bool withRail) => CardSessionSnapshot(
+    context: const ArchiveContext(
+      currencyCode: 'CNY',
+      minorUnitDigits: 2,
+      systemId: 'tunion',
+      applicationId: 'A000000632010105',
+    ),
+    rails: [if (withRail) rail],
+    trips: [for (var i = 0; i < count; i++) debit],
+  ).encode();
+  test('钱包流水已滚出时同一出站记录回导只计一次', () async {
+    final complete = await reimportArchiveFields(snapshot(1, true));
+    final rolled = await reimportArchiveFields(
+      snapshot(0, true),
+      previousSnapshots: [snapshot(1, true)],
+    );
+    final original = projectGalleryArchiveSpending(complete);
+    final repeat = projectGalleryArchiveSpending(rolled);
+    expect(original.total, 300);
+    expect(repeat.total, 300, reason: rolled.importedRecords.toString());
+    final reread = rolled.importedRecords.singleWhere(
+      (r) => r['source'] == 'TU 0x1A',
+    );
+    expect(reread['amount_raw'], '300');
+    expect(reread['amount'], isNull);
+  });
+  test('省略时间列时勾选来源或类型不会丢失确证车费', () async {
+    for (final source in [false, true]) {
+      for (final type in [false, true]) {
+        final h = await reimportArchiveFields(
+          snapshot(0, true),
+          fields: {
+            ArchiveExportField.amount,
+            ArchiveExportField.currency,
+            if (source) ArchiveExportField.source,
+            if (type) ArchiveExportField.recordType,
+          },
+        );
+        expect(
+          projectGalleryArchiveSpending(h).total,
+          300,
+          reason: h.importedRecords.toString(),
+        );
+      }
+    }
+  });
+  test('同终端跨日的展示关联不能抵消另一天的出站扣款', () async {
+    final older = jsonDecode(snapshot(1, true));
+    final trip = older['trips'][0];
+    final nextDay = moment.add(const Duration(days: 1));
+    trip['time'] = nextDay.millisecondsSinceEpoch;
+    trip['capturedTimes']['time']['civil'] = nextDay.toIso8601String();
+    for (final reread in [false, true]) {
+      final batches = [
+        for (final (i, payload) in [
+          if (reread) snapshot(0, true),
+          jsonEncode(older),
+        ].indexed)
+          ArchiveBatchEvidence(
+            id: 'capture-$i',
+            readAt: 2 - i,
+            storedParseVersion: 1,
+            origin: 'test',
+            timeSource: 'captured',
+            decoded: CardSessionSnapshot.decodeResult(payload),
+            issues: const [],
+          ),
+      ];
+      final original = ArchiveHistoryResult(
+        card: null,
+        batches: batches,
+        records: ArchiveHistory.projectRecords(batches),
+      );
+      expect(projectGalleryArchiveSpending(original).total, 600);
+      final history = await reimportArchiveFields(
+        reread ? snapshot(0, true) : jsonEncode(older),
+        previousSnapshots: [if (reread) jsonEncode(older)],
+      );
+      final rows = history.importedRecords;
+      expect(rows.map((row) => row['amount']), everyElement('-3.00'));
+      expect(projectGalleryArchiveSpending(history).total, 600);
+      expect(
+        rows.singleWhere((row) => row['source'] == 'TU 0x1A')['exit_time'],
+        moment.toIso8601String(),
+      );
+    }
+  });
+  test('同次同刻的出站和钱包金额有冲突时，字段回导保留两个原始金额', () async {
+    for (final walletFen in [0, 400, 300]) {
+      final data = jsonDecode(snapshot(1, true));
+      data['trips'][0]['amountFen'] = walletFen;
+      final history = await reimportArchiveFields(jsonEncode(data));
+      final rows = history.importedRecords;
+      if (walletFen == 300) {
+        expect(rows.single['source'], 'TU 0x18 + 0x1A');
+        expect(rows.single['amount_raw'], '300');
+      } else {
+        expect(
+          {for (final row in rows) row['source']: row['amount_raw']},
+          {'TU 0x18': '$walletFen', 'TU 0x1A': '300'},
+        );
+      }
+    }
+  });
+  test('不同金额或钱包的旧记录保留各自扣款和原始依据', () async {
+    for (final mismatch in ['amount', 'wallet']) {
+      final old = jsonDecode(snapshot(1, true));
+      if (mismatch == 'amount') {
+        old['trips'][0]['amountFen'] = 400;
+      } else {
+        old['context']['applicationId'] = 'other-wallet';
+      }
+      final history = await reimportArchiveFields(
+        snapshot(0, true),
+        previousSnapshots: [jsonEncode(old)],
+      );
+      expect(
+        projectGalleryArchiveSpending(history).total,
+        mismatch == 'amount' ? 700 : 600,
+      );
+      final separate = history.importedRecords.singleWhere(
+        (r) => r['source'] == 'TU 0x1A',
+      );
+      expect(separate['amount'], '-3.00');
+      expect(separate['amount_raw'], '300');
+    }
+  });
+  test('旧批次中两笔钱包流水争用同一出站证据时保留独立观察', () async {
+    final older = jsonDecode(snapshot(2, true));
+    older['trips'][1]['sequence'] = 2;
+    final history = await reimportArchiveFields(
+      snapshot(0, true),
+      previousSnapshots: [jsonEncode(older)],
+    );
+    final row = history.importedRecords.singleWhere(
+      (r) => r['source'] == 'TU 0x1A',
+    );
+    expect(row['amount_raw'], '300');
+    expect(row['amount'], '-3.00');
+  });
+}

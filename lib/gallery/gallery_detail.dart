@@ -16,8 +16,38 @@ extension _GalleryDetail on _GalleryViewState {
   );
 
   Widget _detail() {
-    final card = _selectedCard;
+    final live = _GalleryLiveScope.of(context);
+    final target = c.cards
+        .where((card) => card.id == _entry.cardId)
+        .firstOrNull;
+    final archived = live != null && live._detailId == _entry.cardId;
+    final archiveUnavailable =
+        archived &&
+        (live._detailLoading ||
+            live._detailIssue != null ||
+            !live._detail.containsKey(_entry.cardId));
+    if (live != null && (target == null || archiveUnavailable)) {
+      return _list([
+        _header('卡片详情', back: true),
+        if (archived && live._detailLoading)
+          const Center(
+            child: CircularProgressIndicator(semanticsLabel: '正在加载卡片档案'),
+          )
+        else if (archived && live._detailIssue != null)
+          _empty('卡片档案加载失败', '请返回后重新打开卡片详情。', icon: Icons.error_outline)
+        else
+          _empty('未找到这张卡片', '请返回后重新选择卡片。'),
+      ]);
+    }
+    final card = target ?? _selectedCard;
     final ledger = c.ledger(card);
+    final tuReaderArchiveId = live?.tuReaderArchiveIdFor(card.id);
+    final tripRows = c.detailTab == 0 ? _tripGroupRows(ledger) : const [];
+    final periods = c.detailTab == 1
+        ? _spendingPeriods(
+            live == null ? GalleryController.clock : DateTime.now(),
+          )
+        : null;
     final body = switch (c.detailTab) {
       1 => _spendingChildren(card),
       2 => [_cardInformation(card)],
@@ -38,52 +68,74 @@ extension _GalleryDetail on _GalleryViewState {
               ],
             ),
           ),
-        for (final group in _tripsByDate(ledger).entries) ...[
-          _tripDateHeading(group.key),
-          for (final (index, trip) in group.value.indexed) ...[
-            if (index > 0) _gap(8),
-            Builder(
-              builder: (_) => _panel(
-                _trip(trip),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-              ),
+        if (card.saved && tuReaderArchiveId != null)
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: () => unawaited(_rematchTuReader(tuReaderArchiveId)),
+              child: const Text('用当前数据库重新匹配'),
             ),
-          ],
-        ],
+          ),
       ],
     };
     const navHeight = 56.0;
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = math.max(1.0, constraints.maxWidth - 32);
-        final layout = _DetailCardLayout(
-          context,
-          card,
-          _balancePresentation(card),
-          width,
-        );
+        final balance = _balancePresentation(card);
+        final layout = _DetailCardLayout(context, card, balance, width);
         final tabsHeight = math.max(
           54.0,
           MediaQuery.textScalerOf(context).scale(18) + 26,
         );
+        final baseHeaderHeight = navHeight + tabsHeight + 24;
+        const periodHeaderHeight = _spendingPeriodHeight + 4;
+        final pinPeriods =
+            periods != null &&
+            constraints.maxHeight >= baseHeaderHeight + periodHeaderHeight + 72;
+        final compactHeaderHeight =
+            baseHeaderHeight + (pinPeriods ? periodHeaderHeight : 0);
+        final section = [if (periods != null && !pinPeriods) periods, ...body];
+        final face = OverflowBox(
+          alignment: Alignment.topCenter,
+          minHeight: layout.expandedHeight,
+          maxHeight: layout.expandedHeight,
+          child: RepaintBoundary(
+            child: _GalleryDetailFace(
+              card: card,
+              balance: balance,
+              layout: layout,
+            ),
+          ),
+        );
+        final tabs = SizedBox(
+          height: tabsHeight,
+          child: _tabs(
+            ['最近交易', '消费统计', '卡片信息'],
+            c.detailTab,
+            (index) => c.update(() => c.detailTab = index),
+            id: 'detail-tabs',
+          ),
+        );
+        final pinnedPeriods = pinPeriods ? _detailSwipe(periods) : null;
         return CustomScrollView(
           key: PageStorageKey('gallery-${c.generation}-detail-${card.id}'),
           slivers: [
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              sliver: SliverPersistentHeader(
-                pinned: true,
-                delegate: _GalleryCollapsingHeaderDelegate(
-                  expandedHeight:
-                      navHeight + layout.expandedHeight + tabsHeight + 24,
-                  compactHeight: navHeight + tabsHeight + 24,
-                  builder: (progress) => ColoredBox(
-                    key: const ValueKey('detail-pinned-header'),
-                    color: t.bg,
+            SliverPersistentHeader(
+              pinned: true,
+              delegate: _GalleryCollapsingHeaderDelegate(
+                expandedHeight: compactHeaderHeight + layout.expandedHeight,
+                compactHeight: compactHeaderHeight,
+                builder: (progress) => ColoredBox(
+                  key: const ValueKey('detail-pinned-header'),
+                  color: t.bg,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
                     child: Column(
                       children: [
                         _detailNav(progress, card, navHeight),
                         SizedBox(
+                          key: ValueKey('detail-card-face-${card.id}'),
                           height: _detailLerp(
                             layout.expandedHeight,
                             0,
@@ -92,26 +144,14 @@ extension _GalleryDetail on _GalleryViewState {
                           child: ClipRect(
                             child: Opacity(
                               opacity: (1 - progress).clamp(0.0, 1.0),
-                              child: _GalleryDetailFace(
-                                key: ValueKey('detail-face-${card.id}'),
-                                card: card,
-                                balance: _balancePresentation(card),
-                                layout: layout,
-                              ),
+                              child: face,
                             ),
                           ),
                         ),
                         _gap(12),
-                        SizedBox(
-                          height: tabsHeight,
-                          child: _tabs(
-                            ['最近交易', '消费统计', '卡片信息'],
-                            c.detailTab,
-                            (index) => c.update(() => c.detailTab = index),
-                            id: 'detail-tabs',
-                          ),
-                        ),
+                        tabs,
                         _gap(12),
+                        if (pinnedPeriods != null) ...[_gap(4), pinnedPeriods],
                       ],
                     ),
                   ),
@@ -126,8 +166,12 @@ extension _GalleryDetail on _GalleryViewState {
                 30 + MediaQuery.paddingOf(context).bottom,
               ),
               sliver: SliverList.builder(
-                itemCount: body.length,
-                itemBuilder: (_, index) => _detailSwipe(body[index]),
+                itemCount: section.length + tripRows.length,
+                itemBuilder: (_, index) => _detailSwipe(
+                  index < section.length
+                      ? section[index]
+                      : _tripGroupItem(tripRows[index - section.length]),
+                ),
               ),
             ),
             SliverLayoutBuilder(
@@ -249,6 +293,13 @@ extension _GalleryDetail on _GalleryViewState {
     final live = _GalleryLiveScope.of(context);
     final archive = card.saved ? live?.suicaArchiveFor(card.id) : null;
     final number = archive?.suicaManualNumber;
+    final extensions =
+        live?.historyFor(card.id)?.cardExtensions ?? const <String, dynamic>{};
+    final imported = tuReaderStoredCards(extensions);
+    final matchedApps = {
+      for (final app in tuReaderMatchedApplications(extensions))
+        (app['sourceCardId'], app['appId']): app,
+    };
     final issue = live?.archiveIssue != null
         ? '无法确认档案身份，暂不能编辑卡面编号。'
         : archive?.suicaManualNumberEditIssue;
@@ -274,7 +325,7 @@ extension _GalleryDetail on _GalleryViewState {
                       )
                     : _button(
                         number == null ? '填写卡面编号' : '修改卡面编号',
-                        () => showDialog<void>(
+                        () => showGalleryDialog<void>(
                           context: context,
                           barrierDismissible: false,
                           builder: (_) => _GallerySuicaManualNumberDialog(
@@ -291,15 +342,77 @@ extension _GalleryDetail on _GalleryViewState {
           for (final row in <(String, String)>[
             ('发卡地', card.city),
             ('卡种', card.type),
-            ('有效期', card.valid == '—' ? '未知' : '${card.valid}（未记录日）'),
-            ('当前余额', card.balance(c.includeOverdraft)),
+            ('有效期', card.validityLabel),
+            ('当前余额', c.balanceFor(card)),
             ('最近读取', card.when),
             ('协议', card.type),
           ])
             _kv(row.$1, row.$2),
+          for (final snapshot in imported) ...[
+            _kv(
+              '行旅录卡名',
+              tuReaderText((snapshot['card'] as Map?)?['name']) ?? '未知',
+            ),
+            _kv(
+              '行旅录卡型',
+              ((snapshot['card'] as Map?)?['card_type'] as String?) ?? '未知',
+            ),
+            if (snapshot['apps'] case final List apps)
+              for (final app in apps.whereType<Map<String, dynamic>>()) ...[
+                const Divider(),
+                _kv('应用 AID', tuReaderText(app['selected_aid']) ?? '未知'),
+                _kv('行旅录应用卡号', tuReaderText(app['app_card_number']) ?? '未知'),
+                _kv(
+                  '行旅录钱包余额',
+                  app['balance_fen'] is int ? '${app['balance_fen']} 分' : '未知',
+                ),
+                _kv('应用读取时间', _tuReaderAppReadTime(app['read_at'])),
+                if (app['select_resp'] == null) _kv('应用来源', '行旅录导入推断'),
+                if (matchedApps[(
+                      (snapshot['card'] as Map?)?['card_id'],
+                      app['app_id'],
+                    )]
+                    case final matched?)
+                  ..._tuReaderMatchedAppFields(matched),
+              ],
+          ],
         ],
       ),
     );
+  }
+
+  List<Widget> _tuReaderMatchedAppFields(Map<String, dynamic> app) => [
+    for (final (label, key) in const [
+      ('TA 应用', 'applicationName'),
+      ('TA 协议', 'protocol'),
+      ('TA 卡名', 'officialName'),
+      ('TA 发卡机构', 'issuerName'),
+      ('TA 发卡地', 'cityName'),
+      ('发行机构代码', 'issuerCode'),
+      ('发卡城市码', 'cityCode'),
+      ('TA 卡号', 'cardNumber'),
+      ('应用序列号', 'serial'),
+      ('应用生效日', 'effectiveDate'),
+      ('应用到期日', 'expiryDate'),
+      ('应用版本', 'applicationVersion'),
+      ('参考库版本', 'referenceVersion'),
+    ])
+      if (tuReaderText(app[key]) case final value?) _kv(label, value),
+    if (tuReaderText(app['cardType']) case final cardType?)
+      _kv('TA 卡种', cardTypeLabel(cardType)),
+    if (app['interop'] case final bool enabled)
+      _kv('互联互通', enabled ? '启用' : '未启用'),
+    if (app['balanceFen'] case final int value) _kv('TA 解析余额响应', '$value 分'),
+    if (app['identificationSource'] case final String source)
+      _kv('TA 识别依据', tuReaderCardSourceLabel(source)),
+  ];
+
+  String _tuReaderAppReadTime(Object? epoch) {
+    if (epoch is! int || epoch <= 0 || epoch > 8640000000000000) return '未读取';
+    return DateTime.fromMillisecondsSinceEpoch(epoch)
+        .toLocal()
+        .toString()
+        .substring(0, 19);
   }
 
   Future<void> _selectSpendingPeriod(
@@ -317,8 +430,9 @@ extension _GalleryDetail on _GalleryViewState {
     }
     final first = _spendingSelection.start ?? galleryCalendarDay(now);
     final last = _spendingSelection.end ?? first;
-    final selected = await showDialog<DateTimeRange>(
+    final selected = await showGalleryDialog<DateTimeRange>(
       context: context,
+      useSurfaceTransition: true,
       builder: (_) => _GalleryRangePickerDialog(
         initialStart: first,
         initialEnd: last,
@@ -358,19 +472,16 @@ extension _GalleryDetail on _GalleryViewState {
           child: InkWell(
             borderRadius: BorderRadius.circular(20),
             onTap: () => _selectSpendingPeriod(period, now),
-            child: SizedBox(
-              height: 40,
-              child: Center(
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    child: Text(
-                      label,
-                      style: GalleryTypography.label.copyWith(
-                        fontWeight: FontWeight.w500,
-                        color: selected ? t.onTone : t.muted,
-                      ),
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Text(
+                    label,
+                    style: GalleryTypography.label.copyWith(
+                      fontWeight: FontWeight.w500,
+                      color: selected ? t.onTone : t.muted,
                     ),
                   ),
                 ),
@@ -392,37 +503,39 @@ extension _GalleryDetail on _GalleryViewState {
               c.ledger(card),
               selection: _spendingSelection,
             )
-          : projectGalleryArchiveSpending(
+          : _archiveSpending.summary(
               history,
-              selection: _spendingSelection,
+              c.ledger(card),
+              _spendingSelection,
             ),
-      now: live == null ? GalleryController.clock : DateTime.now(),
     );
   }
 
-  List<Widget> _spendingWidgets(
-    GallerySpendingSummary summary, {
-    required DateTime now,
-  }) {
+  Widget _spendingPeriods(DateTime now) => SizedBox(
+    key: const ValueKey('spending-periods'),
+    height: _spendingPeriodHeight,
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final (index, (period, label)) in [
+          (GallerySpendingPeriod.all, '全部'),
+          (GallerySpendingPeriod.week, '本周'),
+          (GallerySpendingPeriod.month, '本月'),
+          (GallerySpendingPeriod.year, '本年'),
+          (GallerySpendingPeriod.custom, '自定义'),
+        ].indexed) ...[
+          if (index > 0) const SizedBox(width: 8),
+          Expanded(child: _spendingPeriodButton(period, label, now)),
+        ],
+      ],
+    ),
+  );
+
+  List<Widget> _spendingWidgets(GallerySpendingSummary summary) {
     final range = _spendingSelection.start == null
         ? '全部已保留记录'
         : '${_spendingDate(_spendingSelection.start!)} ～ ${_spendingDate(_spendingSelection.end!)}';
     return <Widget>[
-      Row(
-        key: const ValueKey('spending-periods'),
-        children: [
-          for (final (index, (period, label)) in [
-            (GallerySpendingPeriod.all, '全部'),
-            (GallerySpendingPeriod.week, '本周'),
-            (GallerySpendingPeriod.month, '本月'),
-            (GallerySpendingPeriod.year, '本年'),
-            (GallerySpendingPeriod.custom, '自定义'),
-          ].indexed) ...[
-            if (index > 0) const SizedBox(width: 8),
-            Expanded(child: _spendingPeriodButton(period, label, now)),
-          ],
-        ],
-      ),
       Padding(
         padding: const EdgeInsets.symmetric(vertical: 12),
         child: Row(
@@ -505,11 +618,7 @@ extension _GalleryDetail on _GalleryViewState {
           GallerySpendingBucketUnit.year => '按年',
         },
       ),
-      _panel(_spendingChart(summary)),
-      _sectionTitle('分类开销'),
-      _panel(_spendingCategories(summary)),
       if (summary.undatedCount > 0) ...[
-        _gap(12),
         _text(
           _spendingSelection.period == GallerySpendingPeriod.all
               ? '${summary.undatedCount} 笔消费未记录完整日期，已计入总额和分类，未纳入趋势及日均。'
@@ -517,13 +626,11 @@ extension _GalleryDetail on _GalleryViewState {
           role: GalleryTypography.caption,
           color: t.muted,
         ),
+        _gap(12),
       ],
-      _gap(12),
-      _text(
-        '仅统计本卡已保留且币种明确的扣款，不包含充值或过程记录，可能不代表完整消费历史。',
-        role: GalleryTypography.caption,
-        color: t.muted,
-      ),
+      _panel(_spendingChart(summary)),
+      _sectionTitle('分类开销'),
+      _panel(_spendingCategories(summary)),
     ];
   }
 
@@ -536,6 +643,7 @@ extension _GalleryDetail on _GalleryViewState {
         icon: Icons.bar_chart_rounded,
       );
     }
+    final palette = t.cardChart;
     final rawMax = buckets.map((entry) => entry.amount).reduce(math.max);
     final axis = _niceAxisScale(rawMax);
     final ticks = [for (var v = 0; v <= axis.max; v += axis.step) v];
@@ -597,7 +705,7 @@ extension _GalleryDetail on _GalleryViewState {
                           child: _text(
                             tickLabels[index],
                             role: GalleryTypography.caption,
-                            color: t.muted,
+                            color: palette.axis,
                             lines: 1,
                           ),
                         ),
@@ -622,7 +730,8 @@ extension _GalleryDetail on _GalleryViewState {
                           child: CustomPaint(
                             painter: _SpendingGridPainter(
                               ticks.length - 1,
-                              t.line,
+                              palette.grid,
+                              palette.axis,
                             ),
                           ),
                         ),
@@ -644,6 +753,7 @@ extension _GalleryDetail on _GalleryViewState {
                                         _text(
                                           summary.format(bucket.amount),
                                           role: GalleryTypography.caption,
+                                          color: palette.label,
                                           lines: 1,
                                         ),
                                         _gap(8),
@@ -668,7 +778,9 @@ extension _GalleryDetail on _GalleryViewState {
                                                 value * barHeight,
                                               ),
                                               decoration: BoxDecoration(
-                                                color: t.data1,
+                                                color: palette.sequence(
+                                                  bucket.amount / axis.max,
+                                                ),
                                                 borderRadius:
                                                     BorderRadius.circular(6),
                                               ),
@@ -679,7 +791,7 @@ extension _GalleryDetail on _GalleryViewState {
                                         _text(
                                           bucket.label,
                                           role: GalleryTypography.caption,
-                                          color: t.muted,
+                                          color: palette.axis,
                                           lines: 1,
                                         ),
                                       ],
@@ -702,8 +814,16 @@ extension _GalleryDetail on _GalleryViewState {
   }
 
   Widget _spendingCategories(GallerySpendingSummary summary) {
-    const names = ['轨道交通', '公共汽电车', '其他'];
-    final colors = [t.data1, t.data2, t.data3];
+    final palette = t.cardChart;
+    final categories = [
+      (TripModeFilter.rail, GalleryChartCategory.railTransit),
+      (TripModeFilter.bus, GalleryChartCategory.publicTransit),
+      (TripModeFilter.other, GalleryChartCategory.other),
+    ];
+    final names = [for (final (mode, _) in categories) tripModeLabels[mode]!];
+    final colors = [
+      for (final (_, category) in categories) palette.category(category),
+    ];
     final fractions = [
       for (final name in names)
         summary.total == 0
@@ -715,13 +835,18 @@ extension _GalleryDetail on _GalleryViewState {
       height: 144,
       child: TweenAnimationBuilder<List<double>>(
         tween: _SpendingFractionsTween(
-          begin: List.filled(3, 0),
+          begin: List.filled(categories.length, 0),
           end: fractions,
         ),
         duration: _reduceMotion ? Duration.zero : _GalleryMotion.expand,
         curve: _GalleryMotion.standard,
         builder: (_, values, child) => CustomPaint(
-          painter: _SpendingRingPainter(values, colors, t.chartTrack),
+          painter: _SpendingRingPainter(
+            values,
+            colors,
+            palette.track,
+            palette.surface,
+          ),
           child: child,
         ),
         child: Center(
@@ -730,13 +855,18 @@ extension _GalleryDetail on _GalleryViewState {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _text('总开销', role: GalleryTypography.caption, color: t.muted),
+                _text(
+                  '总开销',
+                  role: GalleryTypography.caption,
+                  color: palette.label,
+                ),
                 _gap(4),
                 FittedBox(
                   fit: BoxFit.scaleDown,
                   child: _text(
                     summary.format(summary.total),
                     role: GalleryTypography.section,
+                    color: palette.label,
                   ),
                 ),
               ],
@@ -749,36 +879,39 @@ extension _GalleryDetail on _GalleryViewState {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (summary.categories.isEmpty)
-          _text('暂无支出数据', role: GalleryTypography.caption, color: t.muted)
+          _text('暂无支出数据', role: GalleryTypography.caption, color: palette.label)
         else
           for (final (index, name) in names.indexed)
-            if (summary.categories.containsKey(name))
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Icon(Icons.circle, size: 9, color: colors[index]),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Icon(Icons.circle, size: 9, color: colors[index]),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _text(
+                          name,
+                          role: GalleryTypography.label,
+                          color: palette.label,
+                        ),
+                        _text(
+                          '${summary.format(summary.categories[name] ?? 0)} · ${(fractions[index] * 100).toStringAsFixed(1)}%',
+                          role: GalleryTypography.caption,
+                          color: palette.label,
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _text(name, role: GalleryTypography.label),
-                          _text(
-                            '${summary.format(summary.categories[name]!)} · ${(fractions[index] * 100).toStringAsFixed(1)}%',
-                            role: GalleryTypography.caption,
-                            color: t.muted,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
+            ),
       ],
     );
     return LayoutBuilder(
@@ -795,6 +928,8 @@ extension _GalleryDetail on _GalleryViewState {
     );
   }
 }
+
+const _spendingPeriodHeight = 42.0;
 
 double _detailLerp(double first, double last, double progress) =>
     first + (last - first) * progress;
@@ -915,7 +1050,6 @@ class _DetailCardLayout {
 /// (spec 2.2 §13–14, user mock); there is no separate compact capsule.
 class _GalleryDetailFace extends StatelessWidget {
   const _GalleryDetailFace({
-    super.key,
     required this.card,
     required this.balance,
     required this.layout,
@@ -925,16 +1059,15 @@ class _GalleryDetailFace extends StatelessWidget {
   final _DetailCardLayout layout;
 
   @override
-  Widget build(BuildContext context) {
-    final tokens = Theme.of(context).extension<GalleryTokens>()!;
+  Widget build(BuildContext context) => _withFaceInk(card, _content);
+
+  Widget _content(_FaceInk? ink) {
     final face = GalleryCardFace.byId(card.face);
-    final foreground = card.image == null
-        ? face.foreground
-        : GalleryCardFace.imageForeground;
+    final foreground = ink?.primary ?? face.foreground;
     final nameStyle = GalleryTypography.card.copyWith(
       fontSize: 24,
       height: 30 / 24,
-      color: foreground,
+      color: ink?.title ?? foreground,
     );
     final amountStyle = GalleryTypography.amount.copyWith(
       color: foreground,
@@ -943,7 +1076,7 @@ class _GalleryDetailFace extends StatelessWidget {
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     final unitStyle = GalleryTypography.caption.copyWith(
-      color: foreground,
+      color: ink?.secondary ?? foreground,
       fontSize: 16,
       height: 22 / 16,
     );
@@ -952,7 +1085,7 @@ class _GalleryDetailFace extends StatelessWidget {
       fontSize: 14,
       height: 20 / 14,
       fontWeight: FontWeight.w500,
-      color: foreground,
+      color: ink?.secondary ?? foreground,
     );
     final currencyLabel = _faceCurrencyLabel(balance.currencyLabel);
     final cardNumber = _faceCardNumberText(card);
@@ -1011,15 +1144,21 @@ class _GalleryDetailFace extends StatelessWidget {
             fit: StackFit.passthrough,
             children: [
               if (card.image != null)
-                Positioned.fill(child: _FaceCropImage(card: card)),
+                Positioned.fill(
+                  child: _FaceCropImage(card: card, ink: ink!),
+                ),
               Positioned(
                 left: 20,
                 top: 20,
                 right: 20,
-                child: Text(
-                  card.name,
-                  key: ValueKey('face-title-${card.id}'),
-                  style: nameStyle,
+                child: _faceRegion(
+                  ink,
+                  _FaceField.title,
+                  Text(
+                    card.name,
+                    key: ValueKey('face-title-${card.id}'),
+                    style: nameStyle,
+                  ),
                 ),
               ),
               Positioned(
@@ -1030,21 +1169,19 @@ class _GalleryDetailFace extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    amount,
+                    _faceRegion(ink, _FaceField.amount, amount),
                     const SizedBox(height: 4),
-                    Container(
-                      key: ValueKey('face-card-number-${card.id}'),
-                      decoration: card.image != null && !tokens.dark
-                          ? BoxDecoration(
-                              color: Colors.black.withValues(alpha: .35),
-                              borderRadius: BorderRadius.circular(6),
-                            )
-                          : null,
-                      child: Text(
-                        cardNumber,
-                        semanticsLabel: '卡号，$cardNumber',
-                        textAlign: TextAlign.left,
-                        style: cardNumberStyle,
+                    _faceRegion(
+                      ink,
+                      _FaceField.number,
+                      Container(
+                        key: ValueKey('face-card-number-${card.id}'),
+                        child: Text(
+                          cardNumber,
+                          semanticsLabel: '卡号，$cardNumber',
+                          textAlign: TextAlign.left,
+                          style: cardNumberStyle,
+                        ),
                       ),
                     ),
                   ],
@@ -1073,10 +1210,10 @@ class _SpendingFractionsTween extends Tween<List<double>> {
 }
 
 class _SpendingRingPainter extends CustomPainter {
-  _SpendingRingPainter(this.values, this.colors, this.track);
+  _SpendingRingPainter(this.values, this.colors, this.track, this.surface);
   final List<double> values;
   final List<Color> colors;
-  final Color track;
+  final Color track, surface;
   @override
   void paint(Canvas canvas, Size size) {
     final rect = (Offset.zero & size).deflate(7);
@@ -1085,11 +1222,23 @@ class _SpendingRingPainter extends CustomPainter {
       ..strokeWidth = 12
       ..color = track;
     canvas.drawOval(rect, paint);
+    final hasSegments = values.where((value) => value > 0).length > 1;
     var start = -math.pi / 2;
     for (var i = 0; i < values.length; i++) {
       final sweep = values[i] * math.pi * 2;
       if (sweep > 0) {
-        canvas.drawArc(rect, start, sweep, false, paint..color = colors[i]);
+        // Bound the separator by the slice size so very small slices remain visible.
+        final inset = hasSegments ? math.min(.012, sweep / 4) : 0.0;
+        if (inset > 0) {
+          canvas.drawArc(rect, start, sweep, false, paint..color = surface);
+        }
+        canvas.drawArc(
+          rect,
+          start + inset,
+          sweep - 2 * inset,
+          false,
+          paint..color = colors[i],
+        );
       }
       start += sweep;
     }
@@ -1099,28 +1248,31 @@ class _SpendingRingPainter extends CustomPainter {
   bool shouldRepaint(_SpendingRingPainter old) =>
       !listEquals(values, old.values) ||
       !listEquals(colors, old.colors) ||
-      track != old.track;
+      track != old.track ||
+      surface != old.surface;
 }
 
 class _SpendingGridPainter extends CustomPainter {
-  _SpendingGridPainter(this.intervals, this.color);
+  _SpendingGridPainter(this.intervals, this.grid, this.axis);
   final int intervals;
-  final Color color;
+  final Color grid, axis;
   @override
   void paint(Canvas canvas, Size size) {
     if (intervals <= 0) return;
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = 1;
+    final paint = Paint()..strokeWidth = 1;
     for (var i = 0; i <= intervals; i++) {
       final y = size.height * (1 - i / intervals);
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
+      canvas.drawLine(
+        Offset(0, y),
+        Offset(size.width, y),
+        paint..color = i == 0 ? axis : grid,
+      );
     }
   }
 
   @override
   bool shouldRepaint(_SpendingGridPainter old) =>
-      intervals != old.intervals || color != old.color;
+      intervals != old.intervals || grid != old.grid || axis != old.axis;
 }
 
 bool _sameCalendarDay(DateTime a, DateTime b) =>
@@ -1299,7 +1451,7 @@ class _GalleryRangePickerDialogState extends State<_GalleryRangePickerDialog> {
     final t = Theme.of(context).extension<GalleryTokens>()!;
     final daysInMonth = DateTime(_month.year, _month.month + 1, 0).day;
     final leading = DateTime(_month.year, _month.month, 1).weekday - 1;
-    return Dialog(
+    return GalleryPanelDialog(
       key: const ValueKey('spending-range-dialog'),
       backgroundColor: t.surface,
       insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
@@ -1309,7 +1461,7 @@ class _GalleryRangePickerDialogState extends State<_GalleryRangePickerDialog> {
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 400),
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Column(
             mainAxisSize: MainAxisSize.min,

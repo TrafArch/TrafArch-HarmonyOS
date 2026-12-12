@@ -17,7 +17,7 @@ export default class EntryAbility extends FlutterAbility {
     const info = this.context.abilityInfo;
     this.nfc = new NfcChannels(messenger, {
       bundleName: info.bundleName, moduleName: info.moduleName, abilityName: info.name
-    });
+    }, this.context.cacheDir);
     this.nfc.setForeground(this.foreground);
     this.platform = new PlatformChannels(messenger, this.context);
     this.files = new FileChannels(messenger, this.context);

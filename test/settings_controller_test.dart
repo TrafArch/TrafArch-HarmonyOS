@@ -26,6 +26,24 @@ class _BlockingSettingsStore implements SettingsStore {
   }
 }
 
+class _DelayedPolicyRead extends MemorySettingsStore {
+  _DelayedPolicyRead(String policy)
+      : super({SettingsKeys.archiveConflictPolicy: policy});
+
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<String?> read(String key) async {
+    final value = await super.read(key);
+    if (key == SettingsKeys.archiveConflictPolicy) {
+      entered.complete();
+      await release.future;
+    }
+    return value;
+  }
+}
+
 void main() {
   group('SettingsController 已存在记录策略', () {
     test('默认覆盖，并持久化跳过与每次询问', () async {
@@ -53,6 +71,24 @@ void main() {
       expect(reloaded.archiveConflictPolicy, ArchiveConflictPolicy.ask);
     });
 
+    for (final selected in [ArchiveConflictPolicy.skip, ArchiveConflictPolicy.overwrite]) {
+      test('初始化时选择的策略优先于先前的磁盘读取 ${selected.name}', () async {
+        final store = _DelayedPolicyRead('ask');
+        final controller = SettingsController(
+          store,
+          AppLogger(store: MemoryLogStore()),
+        );
+        addTearDown(controller.dispose);
+        final init = controller.initialize();
+        await store.entered.future;
+        await controller.setArchiveConflictPolicy(selected);
+        store.release.complete();
+        await init;
+        expect(controller.archiveConflictPolicy, selected);
+        expect(store.values[SettingsKeys.archiveConflictPolicy], selected.name);
+      });
+    }
+
     test('未知持久化值回退覆盖', () async {
       final controller = SettingsController(
         MemorySettingsStore({
@@ -67,6 +103,31 @@ void main() {
   });
 
   group('SettingsController 上海交通卡可透支余额', () {
+    test('旧设置沿用上海的值，八达通独立持久化', () async {
+      final store = MemorySettingsStore({
+        SettingsKeys.includeShanghaiOverdraft: 'true',
+      });
+      final controller = SettingsController(
+        store,
+        AppLogger(store: MemoryLogStore()),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      expect(controller.includeShanghaiOverdraft, isTrue);
+      expect(controller.includeOctopusOverdraft, isFalse);
+      await controller.setIncludeOctopusOverdraft(true);
+      await controller.setIncludeShanghaiOverdraft(false);
+
+      final reloaded = SettingsController(
+        store,
+        AppLogger(store: MemoryLogStore()),
+      );
+      addTearDown(reloaded.dispose);
+      await reloaded.initialize();
+      expect(reloaded.includeShanghaiOverdraft, isFalse);
+      expect(reloaded.includeOctopusOverdraft, isTrue);
+    });
+
     test('未保存过设置时默认关闭，初始化不会开启', () async {
       final controller = SettingsController(
         MemorySettingsStore(),

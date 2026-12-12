@@ -1,6 +1,8 @@
 import '../../../protocols/felica/models/felica_capture.dart';
 import '../../../protocols/transit/card_parser.dart';
+import '../../../protocols/transit/local/local_card_models.dart';
 import '../domain/card_read_outcome.dart';
+import 'macau_diagnostic_fields.dart';
 
 /// Freeze the parser's final result at read time. These records also cover
 /// fields which have no unique physical response (summaries and partial reads).
@@ -8,7 +10,10 @@ Iterable<Map<String, Object?>> captureParserRecords(
   CardReadOutcome outcome,
 ) sync* {
   switch (outcome) {
-    case TransitReadOutcome(:final card):
+    case TransitReadOutcome(:final card, :final applications, :final felica):
+      if (felica != null) {
+        yield* captureParserRecords(FelicaReadOutcome(felica));
+      }
       final parser = card.parserId;
       yield _record(parser, 'identity', {
         'parserName': card.parserName,
@@ -44,7 +49,23 @@ Iterable<Map<String, Object?>> captureParserRecords(
           'rawHex': tx.rawHex,
         });
       }
-      if (card.localCard case final local?) {
+      final macauEvidence = applications
+          .where((app) => app.appId == 'macau' && app.confirmed)
+          .firstOrNull
+          ?.payload;
+      final macau = macauEvidence is ReadResult
+          ? macauEvidence
+          : applications.isEmpty && card.localCard?.info.isMacauPass == true
+          ? card.localCard
+          : null;
+      if (macau != null) {
+        yield _record('macau', 'localCardInfo', macauInfoFields(macau));
+        yield _record('macau', 'balance', macauBalanceFields(macau));
+        for (final row in macau.records) {
+          yield _record('macau', 'localRecords', macauTransactionFields(row));
+        }
+      }
+      if (card.localCard case final local? when !local.info.isMacauPass) {
         yield _record(parser, 'localCardInfo', {
           'issuerCode': local.info.issuerCode,
           'issuerCode2': local.info.issuerCode2,
@@ -53,6 +74,7 @@ Iterable<Map<String, Object?>> captureParserRecords(
           'cardTypeCode': local.info.cardTypeCode,
           'subtypeCode': local.info.subtypeCode,
           'issueDate': local.info.issueDate?.toIso8601String(),
+          'startDate': ?local.info.startDate?.toIso8601String(),
           'expiryDate': local.info.expiryDate?.toIso8601String(),
           'rawInfo': local.info.rawInfo,
           'displayCardNumber': ?local.info.displayCardNumber,
@@ -74,7 +96,7 @@ Iterable<Map<String, Object?>> captureParserRecords(
               'balanceDelta': r.balanceDelta,
             'tripDelta': ?r.tripDelta,
             if (!local.info.isSuzhou && !local.info.isTFT)
-              'balanceAfter': r.balanceAfter,
+              'balanceAfter': ?r.observedBalanceAfter,
             'terminalHex': r.terminalHex,
             'time': r.timestamp.millisecondsSinceEpoch == 0
                 ? null

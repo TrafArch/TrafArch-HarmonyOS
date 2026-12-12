@@ -1,15 +1,136 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:transit_card_analyzer/features/archive/application/archive_controller.dart';
+import 'package:transit_card_analyzer/features/archive/application/archive_history.dart';
+import 'package:transit_card_analyzer/features/archive/data/card_repository.dart';
+import 'package:transit_card_analyzer/features/reference_data/data/tunion_knowledge_base.dart';
 import 'package:transit_card_analyzer/features/scan/application/local_card_reader.dart';
+import 'package:transit_card_analyzer/features/scan/application/parser_diagnostic_capture.dart';
+import 'package:transit_card_analyzer/features/scan/domain/card_read_outcome.dart';
+import 'package:transit_card_analyzer/features/scan/domain/scan_presentation.dart';
+import 'package:transit_card_analyzer/features/trips/local_card_trip_presenter.dart';
+import 'package:transit_card_analyzer/platform/storage/log_exporter.dart';
 import 'package:transit_card_analyzer/protocols/transit/card_parser.dart';
 import 'package:transit_card_analyzer/protocols/transit/local/apdu_exchange.dart';
 import 'package:transit_card_analyzer/protocols/transit/local/cards/wuhan_tong_card.dart';
 import 'package:transit_card_analyzer/protocols/transit/local/local_card_models.dart';
+import 'package:transit_card_analyzer/protocols/transit/multiapp/application_evidence.dart';
 import 'package:transit_card_analyzer/protocols/transport/transport_failure.dart';
+
+import 'support/test_database.dart';
 
 const _selectWhctc = '00A40400094150312E5748435443';
 
 void main() {
   group('老版武汉通（WHCTC）', () {
+    test('普通钱包扣款不推定交通方式', () async {
+      final result = (await LocalCardReader(_CardLink(_whctcResponse).call).read())!;
+      final presentation = describeLocalTrip(result.readResult.trips.single,
+          currencySymbol: '¥', profile: LocalTripProfile.wuhan);
+      expect(presentation.mode.name, 'other');
+      expect(presentation.info.category, isNull);
+      expect(presentation.info.sourceLabel, '武汉通钱包流水');
+    });
+
+    test('整批末条截断时只补读后续槽位', () async {
+      final next = List.of(_logRecord)..[1] = 2;
+      final slots = <int>[];
+      final link = _CardLink((cmd) {
+        if (_hex(cmd) == '00B201C500') return _ok([..._logRecord, next.first]);
+        if (cmd[1] == 0xB2 && cmd[3] == 0xC4) {
+          slots.add(cmd[2]);
+          if (cmd[2] == 2) return _ok(next);
+          return [0x6A, 0x83];
+        }
+        return _whctcResponse(cmd);
+      });
+      final result = (await LocalCardReader(link.call).read())!;
+      expect(result.readResult.trips.map((r) => r.recordNumber), [1, 2]);
+      expect(slots, [2, 3]);
+    });
+
+    test('非法交易时间保留原始记录并标记时间未知', () async {
+      for (final date in [[0x20,0x26,2,0x31], [0x20,0x26,0x0a,1]]) {
+        final raw = List.of(_logRecord)..setRange(16,20,date);
+        final link = _CardLink((cmd) => _hex(cmd) == '00B201C400' ? _ok(raw) : _whctcResponse(cmd));
+        final result = (await LocalCardReader(link.call).read())!;
+        final row = result.readResult.trips.single;
+        expect(row.timestamp.millisecondsSinceEpoch, 0);
+        expect(row.response, raw);
+      }
+    });
+
+    test('信息文件只返回有效期时仍保留完整日期', () async {
+      for (final length in [19,20,23,24]) {
+        final link = _CardLink((cmd) => _hex(cmd) == '00B0850000'
+            ? _ok(_infoFile.take(length).toList()) : _whctcResponse(cmd));
+        final info = (await LocalCardReader(link.call).read())!.readResult.info;
+        expect(info.expiryDate, length >= 20 ? DateTime(2030,12,31) : null);
+        expect(info.startDate, length >= 24 ? DateTime(2024,1,1) : null);
+      }
+    });
+
+    test('武汉通读到分钟时不补写交易秒数', () async {
+      final result = (await LocalCardReader(_CardLink(_whctcResponse).call).read())!;
+      final presentation = describeLocalTrip(result.readResult.trips.single,
+          currencySymbol: '¥', profile: LocalTripProfile.wuhan);
+      expect(presentation.info.timeText, '2026-10-21 12:30');
+    });
+
+    test('未记录的武汉通交易后余额不进入诊断', () async {
+      final result = (await LocalCardReader(_CardLink(_whctcResponse).call).read())!;
+      final rows = captureParserRecords(TransitReadOutcome(result.parsedCard))
+          .map((r) => r['fields']).whereType<Map>().where((r) => r['type'] == 2);
+      expect(result.readResult.info.observedBalance, 1000);
+      expect(rows.single.containsKey('balanceAfter'), isFalse);
+    });
+
+    test('新交易将旧流水推到下一槽时档案只保留两笔', () async {
+      final db = testDatabase();
+      addTearDown(db.close);
+      final repository = CardRepository(db);
+      final controller = ArchiveController(
+        repository,
+        const MethodChannelLogExporter(),
+        (_) {},
+      );
+      addTearDown(controller.dispose);
+      final next = List.of(_logRecord)..[1] = 2;
+      for (final (day, records) in [
+        (1, [_logRecord]),
+        (2, [next, _logRecord]),
+      ]) {
+        final link = _CardLink(
+          (cmd) => _hex(cmd) == '00B201C500'
+              ? _ok(records.expand((r) => r).toList())
+              : _whctcResponse(cmd),
+        );
+        final result = (await LocalCardReader(link.call).read())!;
+        final view = ScanPresentation(
+          TransitReadOutcome(
+            result.parsedCard,
+            applications: result.applications,
+          ),
+          KnowledgeBase.empty(),
+        );
+        controller.stage(
+          view,
+          'wuhan-$day',
+          DateTime.utc(2026, 11, day),
+          const [],
+        );
+        expect(
+          await controller.accept(controller.pending!.pendingSaveId),
+          isTrue,
+        );
+      }
+      final card = (await repository.getAllCards()).single;
+      final history = await ArchiveHistory(repository).load(card.id);
+      expect(
+        history.localCardRecords.map((r) => r.fields['rawBody']),
+        unorderedEquals([_logRecord, next]),
+      );
+    });
+
     test('AP1.WHCTC 确认后读取卡号 / 有效期 / 余额 / SFI 24 流水', () async {
       final link = _CardLink(_whctcResponse);
       final result = await LocalCardReader(link.call).read();
@@ -47,6 +168,61 @@ void main() {
       expect(trip.timestamp.day, 21);
       expect(trip.timestamp.hour, 12);
       expect(trip.timestamp.minute, 30);
+    });
+
+    test('到期日须为真实 BCD 日期，非法原文仍保留', () async {
+      for (final (bytes, expected) in [
+        ([0x20, 0x30, 0x02, 0x31], null),
+        ([0x20, 0x30, 0x0A, 0x01], null),
+        ([0x00, 0x00, 0x01, 0x01], null),
+        ([0x20, 0x28, 0x02, 0x29], DateTime(2028, 2, 29)),
+      ]) {
+        final file = List.of(_infoFile)..setRange(16, 20, bytes);
+        final link = _CardLink((command) => _hex(command) == '00B0850000'
+            ? _ok(file)
+            : _whctcResponse(command));
+        final result = (await LocalCardReader(link.call).read())!;
+        expect(result.parsedCard.info.expireDate, expected);
+        expect(result.readResult.info.rawInfo, file);
+        expect(result.readResult.info.startDate, DateTime(2024, 1, 1));
+      }
+    });
+
+    test('起始日在归档和诊断保留，旧钱包只从本应用有效原文恢复', () async {
+      final link = _CardLink(_whctcResponse);
+      final result = (await LocalCardReader(link.call).read())!;
+      final start = DateTime(2024, 1, 1);
+      expect(result.parsedCard.info.effectiveDate, start);
+      expect(result.readResult.info.issueDate, isNull);
+
+      final app = result.applications.singleWhere((a) => a.appId == 'wuhan');
+      final capture = app.toJson();
+      final payload = Map<String, dynamic>.from(capture['payload'] as Map);
+      CardInfo restore(Map<String, dynamic> data) {
+        final value = ApplicationEvidence.tryParse({...capture, 'payload': data});
+        return (value!.payload as ReadResult).info;
+      }
+
+      expect(payload['startDate'], start.toIso8601String());
+      expect(restore({...payload, 'rawInfo': null}).startDate, start);
+
+      final legacy = Map.of(payload)..remove('startDate');
+      expect(restore(legacy).startDate, start);
+      final truncated = _infoFile.take(23).toList();
+      expect(restore({...legacy, 'rawInfo': truncated}).startDate, isNull);
+      final invalid = List.of(_infoFile)
+        ..setRange(20, 24, [0x20, 0x30, 2, 0x31]);
+      expect(restore({...legacy, 'rawInfo': invalid}).startDate, isNull);
+      expect(restore({...legacy, 'profiles': ['shenzhen']}).startDate, isNull);
+
+      final outcome = TransitReadOutcome(
+        result.parsedCard,
+        applications: result.applications,
+      );
+      expect(
+        captureParserRecords(outcome).map((row) => row['fields']),
+        contains(containsPair('startDate', start.toIso8601String())),
+      );
     });
 
     test('MF 或其文件拒绝时仍选择 AP1.WHCTC；余额只来自选中的应用', () async {

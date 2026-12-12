@@ -73,17 +73,16 @@ try {
     $packages = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json
     $sqlite = $packages.packages | Where-Object name -eq 'sqlite3'
     $packageRoot = ([Uri]$sqlite.rootUri).LocalPath
-    if ((Split-Path -Leaf $packageRoot) -ne 'sqlite3-3.9.1') {
+    if ((Split-Path -Leaf $packageRoot) -ne 'sqlite3-3.9.3') {
         throw 'Revalidate the Windows cross-compile workaround before upgrading sqlite3.'
     }
-    $patched = Join-Path $toolchain 'sqlite3-3.9.1'
+    $patched = Join-Path $toolchain 'sqlite3-3.9.3'
     [void][IO.Directory]::CreateDirectory($patched)
     Get-ChildItem -LiteralPath $packageRoot -Force | Copy-Item -Destination $patched -Recurse -Force
     $hook = Join-Path $patched 'hook/build.dart'
     $hookSource = [IO.File]::ReadAllText($hook)
-    $oldPath = "input.outputDirectory.resolve('sqlite.map').path"
     $oldDispatch = 'final sqlite = SqliteBinary.forBuild(input);'
-    if (!$hookSource.Contains($oldPath) -or !$hookSource.Contains($oldDispatch)) { throw 'SQLite hook logic changed.' }
+    if (!$hookSource.Contains($oldDispatch)) { throw 'SQLite hook logic changed.' }
     $dispatch = @'
 final code = input.config.code;
     final compiler = code.cCompiler?.compiler;
@@ -93,7 +92,7 @@ final code = input.config.code;
         ? CompileSqlite(
             sourceFiles: [(await Isolate.resolvePackageUri(Uri.parse('package:sqlite3/sqlite3.dart')))!
                 .resolve('../sqlite-amalgamation-3540000/sqlite3.c').toFilePath()],
-            defines: CompilerDefines.defaults(false),
+            defines: CompilerDefines.defaults(),
             additionalIncludes: [],
             additionalFlags: [
               '--target=${switch (code.targetArchitecture) {
@@ -114,7 +113,7 @@ final code = input.config.code;
         Copy-Item -LiteralPath (Join-Path $toolchain "sqlite-amalgamation-3540000/$name") -Destination $sqliteSource -Force
     }
     $hookSource = $hookSource.Replace("import 'dart:io';", "import 'dart:io';`nimport 'dart:isolate';")
-    [IO.File]::WriteAllText($hook, $hookSource.Replace($oldDispatch, $dispatch).Replace($oldPath, "input.outputDirectory.resolve('sqlite.map').toFilePath()"))
+    [IO.File]::WriteAllText($hook, $hookSource.Replace($oldDispatch, $dispatch))
     $sqlite.rootUri = ([Uri]($patched + [IO.Path]::DirectorySeparatorChar)).AbsoluteUri
     [IO.File]::WriteAllText($configPath, ($packages | ConvertTo-Json -Depth 12))
 

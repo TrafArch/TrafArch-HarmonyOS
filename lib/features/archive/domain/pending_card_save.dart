@@ -1,6 +1,9 @@
 import 'card_archive_identity.dart';
 import 'card_types.dart';
 
+/// Final archive decision for one read, retained across a recovery checkpoint.
+enum CaptureSaveDisposition { saved, autoSaved, skipped, discarded }
+
 /// 待用户确认保存的卡片档案（读取解析成功后的会话态）。
 ///
 /// 首页「是否保存卡片」确认对话框展示其中的名称与卡号；用户确认后由
@@ -53,7 +56,4 @@ class PendingCardSave {
   String get displayName =>
       officialCardDisplayName(identity.cardType, identity.officialName) ??
       cardTypeLabel(identity.cardType);
-
-  /// 对话框卡号文本：完整卡号；未读取到时为兜底文案。
-  String get cardNumberText => cardNumber ?? '未读取到卡号';
 }

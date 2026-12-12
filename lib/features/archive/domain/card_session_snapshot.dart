@@ -328,7 +328,29 @@ class CardSessionSnapshot {
     }
     try {
       final value = jsonDecode(json);
-      if (value is! Map) return null;
+      if (value is! Map<String, dynamic>) return null;
+      // Only the known envelope and physical evidence carry reader clocks.
+      // Identically named fields in protocol data or unknown extensions may
+      // identify different card observations and must compare in full.
+      void ignoreText(Map<String, dynamic> fields, String key) {
+        if (fields[key] is String) fields.remove(key);
+      }
+
+      ignoreText(value, 'captureAttemptId');
+      ignoreText(value, 'capturedAt');
+      if (value['octopusPurse'] case final Map<String, dynamic> purse) {
+        ignoreText(purse, 'capturedAt');
+      }
+      if (value['rawEvidence'] case final List evidence) {
+        for (final frame in evidence.whereType<Map<String, dynamic>>()) {
+          if (frame['kind'] == 'physical_frame') {
+            ignoreText(frame, 'capturedAt');
+            ignoreText(frame, 'sessionId');
+          } else if (frame['kind'] == 'native_metadata_issue') {
+            ignoreText(frame, 'sessionId');
+          }
+        }
+      }
       return jsonEncode(_stableContent(value));
     } on FormatException {
       return null;
@@ -337,23 +359,12 @@ class CardSessionSnapshot {
 
   static Object? _stableContent(Object? value) {
     if (value is Map) {
-      final keys =
-          value.keys
-              .whereType<String>()
-              .where((key) => !_volatileCaptureFields.contains(key))
-              .toList()
-            ..sort();
+      final keys = value.keys.cast<String>().toList()..sort();
       return {for (final key in keys) key: _stableContent(value[key])};
     }
     if (value is List) return [for (final item in value) _stableContent(item)];
     return value;
   }
-
-  static const _volatileCaptureFields = {
-    'captureAttemptId',
-    'sessionId',
-    'capturedAt',
-  };
 
   /// 历史批次合并：多份快照按记录身份累积去重（交易按 序号+时间+金额+
   /// 终端，0x1A 按 时间+站点+终端，0x1E 按 原始 HEX / 四要素），
@@ -424,7 +435,14 @@ class CardSessionSnapshot {
 
   static Map<String, dynamic> _tripToJson(TransitTrip t, int parseVersion) => {
     'time': t.time.millisecondsSinceEpoch,
-    'capturedTimes': {'time': _civil(t.time)},
+    'capturedTimes': {
+      'time': t.wallClockUsesUtcCarrier
+          ? {
+              'civil': t.time.toIso8601String().replaceFirst('Z', ''),
+              'basis': 'card-wall-unverified',
+            }
+          : _civil(t.time),
+    },
     'amountFen': t.amountFen,
     'overdraftFen': t.overdraftLimitFen,
     'consume': t.isConsume,
@@ -472,7 +490,11 @@ class CardSessionSnapshot {
   };
 
   static TransitTrip? _tripFromJson(Map<String, dynamic> m, int parseVersion) {
-    final time = _date(m['time']);
+    final clocks = m['capturedTimes'];
+    final clock = clocks is Map ? clocks['time'] : null;
+    final floatingUtc =
+        clock is Map && clock['basis'] == 'card-wall-unverified';
+    final time = floatingUtc ? _date(m['time'])?.toUtc() : _date(m['time']);
     if (time == null) return null;
     final matched = m['matchedProcess'];
     final balance = capturedTransactionBalance(m, parseVersion);
@@ -480,6 +502,7 @@ class CardSessionSnapshot {
     final capturedDisplay = m['capturedDisplay'];
     return TransitTrip(
       time: time,
+      wallClockUsesUtcCarrier: floatingUtc,
       amountFen: _int(m['amountFen']) ?? 0,
       overdraftLimitFen: _int(m['overdraftFen']) ?? 0,
       isConsume: m['consume'] == true,
