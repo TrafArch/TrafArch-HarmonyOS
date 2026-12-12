@@ -1,44 +1,15 @@
-# TrafArch Motion 1.2
+# TrafArch Motion 1.0.1
 
 全局运动设计系统与实现规范。适用范围：Flutter 2.x 界面（`lib/gallery/`），含独立样例预览与正式入口的实卡体验。
 
 | 项目 | 内容 |
 | --- | --- |
-| 版本 | 1.2 |
+| 版本 | 1.0.1 |
 | 蓝本 | `2.7_spec.md`（Trafficarch Motion 1.0 全文） |
 | 实现 | `lib/gallery/gallery_motion.dart`（`GalleryMotion`） |
 | 状态 | 现行 |
 
 动效只表达层级、状态和方向，不延迟操作。路由、滚动位置与业务状态不由过时的动画完成回调决定；动画结束回调不得覆盖更新的状态。
-
-## 1.2 弹窗、手势和自适应布局
-
-1.2 统一居中弹窗、导出弹窗和自定义居中模态的呈现。方向型半模态和侧抽屉的导航规则见 [Adaptive Motion](adaptive/06-motion.md)。下文保留较早的页面、菜单、阅读反馈和列表规范。
-
-| 角色 | 时长 | 曲线或用途 |
-| --- | ---: | --- |
-| `popupFast` | 120ms | 轻量交互 |
-| `popupStandard` | 180ms | `easeInOut` 状态切换 |
-| `popupContent` | 200ms | `easeOutCubic` 内容入场 |
-| `popupEnter` | 260ms | `easeOutCubic` 入场 |
-| `popupExit` | 180ms | `easeInCubic` 退场 |
-| `popupResize` | 280ms | `easeInOutCubic` 尺寸变化 |
-| `popupRestore` | 320ms | 手势取消后的弹簧恢复目标 |
-| `themeColors` | 260ms | 全局主题颜色 |
-
-弹窗入场由透明变为不透明，围绕中心从 0.985 缩放至 1，垂直位移由 18dp 收至 0。退出淡出并回到 0.985，向下移动 12dp。遮罩独立在 160ms 内显现，退场时随内容淡出。遮罩颜色随弹窗的表面角色选择，减少动态效果时直接应用目标值。
-
-内容首开可按标题、说明、主体、操作四组轻量淡入，垂直位移最多 8dp。错峰间距 16ms，上限 80ms。勾选、输入等更新仅作用于对应内容，保留焦点、选项和滚动。
-
-### 下拉关闭
-
-单指下拉按 1:1 跟手。距离阈值取 `clamp(弹窗高度 × 0.18, 96dp, 144dp)`。进度为距离除以阈值并限制在 0 到 1，面板不透明度按 `1 − 0.22 × 进度` 变化，遮罩按 `初始不透明度 × (1 − 进度)` 变化。下拉到阈值，或满足确切下拉方向及位移的释放速度达到 900dp/s 时关闭。取消后由弹簧恢复位移和透明度。内部内容优先滚动，到达顶部后的向下位移可交接给弹窗。Android 边缘返回由路由与 `PopScope` 处理。
-
-### JSON 导出模式
-
-「选择字段」和「完整备份」在同一路由切换。共用标题、范围信息、模式控制和底部操作区。内容高度以底线为锚点在 280ms 内更新，模式内容按 150ms 退出及 180ms 进入，位移为 7dp。可用高度由安全区、键盘和弹窗边距共同约束，超出时正文滚动。往返模式保留字段选择和列表位置，减少动态效果时直接切换。
-
-实现集中在 [GalleryMotion](../../lib/gallery/gallery_motion.dart)、[弹窗路由](../../lib/gallery/gallery_popup.dart) 和 [导出界面](../../lib/features/archive/presentation/archive_transfer_dialogs.dart)。Android 真机验收覆盖系统返回取消与提交、键盘遮挡、刷新率及连续拖动和模式切换。
 
 ## 版本说明（1.0.1）
 
@@ -103,7 +74,7 @@
 
 进入用缓出、退出用缓入；反向播放时使用镜像曲线（`Curves.easeInCubic.flipped`），避免退出看起来比进入更慢。不同动画可以共用同一条曲线，但要根据方向和组件特性选择，不统一套 `Curves.easeInOut`。默认曲线 `GalleryMotion.curve` 等于 `decelerate`。
 
-主壳与许可同意屏的主题颜色使用 `themeColors`（260ms）和 `easeInOutSine` 曲线。页面进入与同级切换使用 `GalleryMotion.curve`（`decelerate`，easeOutCubic）。
+`standard` 的实际归属：主壳（`gallery_app.dart`）的主题切换虽传 `themeAnimationCurve: GalleryMotion.standard`，但 `themeAnimationDuration` 为 `Duration.zero`，不播放曲线动画；许可同意屏（`gallery_consent_screen.dart`）的 `theme` 200ms 不是一次性切换，仍按局部过渡播放。页面进入与同级切换都取 `GalleryMotion.curve`（= `decelerate`，easeOutCubic），见 `gallery_navigation.dart:343`／`:668`。
 
 ### 2.3 位移
 
@@ -202,13 +173,11 @@
 固定高度与可拖动两种形态：
 
 - **固定高度**：高度由内容与设计规格确定，不允许拖动改高。
-- **可拖动**：贡献者与许可详情共用中位 57%、展开位 90% 和关闭位 42%。拖动时跟随手指，遮罩随高度调整。松手时用 `sheetSnapProjection` 估算移动趋势，取最接近的停靠位，用 `sheetSnap` 与 `sheetSnapCurve` 平滑收束。重新按下从当前高度接手，减少动态效果时立即到达目标位。
+- **可拖动**：如贡献者与许可详情，中位 57%、展开 90%、低于 42% 触发关闭；吸附时长取 `normal` 220ms，减少动态效果时不吸附。拖动时弹窗跟随手指，遮罩透明度随位置同步变化；松手按速度与位移决定关闭或恢复，恢复从当前位置继续，不重置起点。拖动与程序触发的打开/关闭共用同一位置状态。
 
 关闭方式按场景配置，不要求所有半模态一致：关闭按钮、点击遮罩、下滑、系统返回、Android 预测性返回。拖动关闭不能是唯一方式。图片裁切在存在未提交修改时由业务层拦截关闭并给出确认；卡面裁切属于「返回先退出编辑，再次返回才关闭弹窗」。
 
 实现：`_GallerySheet`（`gallery_overlays.dart`，`DraggableScrollableSheet`，比例常量 0.57／0.42／0.90）；路由时长与遮罩取 `_GalleryPopupRoute` 的 `sheet`/`sheetBack`/`sheetScrim`。
-
-居中删除确认保持内容宽度，以中心为轴从 `confirmationClosedHeight` 展开到实际高度。进入用 `confirmationEnter`，退出用 `confirmationExit` 并同步淡出。返回手势使用同一进度，减少动态效果时直接显示目标态。
 
 ### 3.3 锚点菜单
 
@@ -257,8 +226,7 @@
 
 - 时长 `main` 200ms（蓝本区间 180–220ms），曲线取 `GalleryMotion.curve`（= `decelerate`，easeOutCubic），见 `gallery_navigation.dart:668` 的 `_GalleryMotion.curve.transform(_animation.value)`。
 - 正文原位交叉淡化，可带 ≤200ms 的左右滑动；底栏与标题栏固定，不随页面转场移动。
-- 悬浮底栏可点按或在栏内横拖选页。胶囊静止时内缩 4dp，按压以 `instant` 展开，横拖实时跟手，拖过首尾时渐进减速。松手结合位置与速度确定目标，以 `capsule` 吸附，纵向拖离或取消时回归已选项。减少动态效果时保留跟手预览，松手直接就位。
-- 下沉底栏继续点按切页，两种底栏均支持键盘和读屏激活。正文横滑由页面处理，各分支保留状态与滚动位置。
+- 只允许点击底栏切换，正文横滑不切功能页；保留各分支页面状态与滚动位置。
 - 快速反向时从当前不透明度继续，不从 0 重来。
 - 页面切换不重复执行不必要的入场动画。
 
@@ -295,7 +263,7 @@
 ### 3.8 颜色与主题
 
 - 局部过渡：箭头旋转用 `arrow`（= `theme`）200ms、`standard` 曲线（`gallery_app.dart:597`）；底栏图标与胶囊底色用 `capsule` 180ms、`decelerate` 曲线（`gallery_navigation_item.dart:66`／`:74`／`:87`）；动作组背景切换的 `switchInCurve`／`switchOutCurve` 取 `decelerate`／`accelerate`。
-- 全局主题过渡通过 `GalleryThemeTransition` 同步更新 Material、画布、卡片、状态和图表。快速切换时从当前颜色衔接，系统减少动态效果时直接显示目标色。
+- **项目已确定例外**：全局亮暗主题切换一次性应用语义色（`themeAnimationDuration: Duration.zero`，仅主壳 `gallery_app.dart`；许可同意屏不受此限）。整树逐帧交叉淡化会重建全部主题化组件并掉帧；一次性应用保留布局、状态、滚动位置与输入，减少动态效果用户看到的结果相同。该例外不是遗漏，不得改回整树动画。
 
 ### 3.9 列表项增删与左滑操作
 
@@ -304,8 +272,8 @@
 | 属性 | 插入／左滑揭示 | 移除／回弹 |
 | --- | --- | --- |
 | 时长 | `insert` 260ms／`swipe` 200ms | `remove` 220ms／`swipe` 200ms |
-| 缓动 | `decelerate`（easeOutCubic） | `removalCurve`（easeInCubic）／回弹沿用左滑曲线 |
-| 尺寸与透明度 | 高度 0 → 实际高度，透明度同步 | 高度与透明度同步归零 |
+| 缓动 | `decelerate`（easeOutCubic） | `standard`（easeInOutCubic） |
+| 尺寸与透明度 | 高度 0 → 实际高度，透明度同步 | 高度 → 0 |
 | 位移 | 左滑跟手全程线性，松手用 `swipe` 吸附 | 松手回弹同 `swipe` |
 
 - 左滑只揭示操作托盘，动作必须二次点击；跟手位移始终线性，只有程序吸附用曲线。
@@ -313,7 +281,7 @@
 - 轻量局部高亮（如裁切框激活描边）用 `highlight` 180ms。
 - 减少动态效果时尺寸与位移直达目标态，删除回调不等待动画。
 
-实现：`_GalleryWalletItem`／`_WalletDeparture`／`_GallerySwipeReveal`（`gallery_wallet_item.dart`）、裁切框（`gallery_face_crop.dart`）。
+实现：`_GalleryWalletItem`／`_GallerySwipeReveal`（`gallery_wallet_item.dart`）、裁切框（`gallery_face_crop.dart`）。
 
 ## 4. 中断、反向与连续操作
 
@@ -409,7 +377,6 @@
 | --- | --- | ---: | --- |
 | 折叠展开 | `expand` | 260ms | 3.1 |
 | 折叠收起 | `collapse` | 220ms | 3.1 |
-| 全局主题颜色 | `themeColors` | 260ms | 3.8 |
 | 箭头旋转／局部过渡 | `arrow`（= `theme`） | 200ms | 3.1／3.8 |
 | 半模态打开 | `sheet` | 320ms | 3.2 |
 | 半模态关闭 | `sheetBack` | 240ms | 3.2 |
@@ -427,8 +394,6 @@
 | 读卡示意循环（装饰） | `readLoop` | 2800ms | 3.7 |
 | 列表项插入 | `insert`（= `expand`） | 260ms | 3.9 |
 | 列表项移除 | `remove`（= `collapse`） | 220ms | 3.9 |
-| 可拖半模态吸附／速度投影 | `sheetSnap`／`sheetSnapProjection` | 260／100ms | 3.2 |
-| 删除确认进入／退出 | `popupEnter`／`popupExit` | 260／180ms | 1.2 弹窗 |
 | 左滑揭示与回弹 | `swipe` | 200ms | 3.9 |
 | 局部高亮／描边 | `highlight` | 180ms | 3.7 |
 
@@ -436,7 +401,7 @@
 
 ### 7.3 项目已确定例外
 
-1. **全局主题配色**使用 `GalleryThemeTransition` 的 260ms 颜色插值。`theme` 200ms 用于局部过渡与箭头。
+1. **主题切换一次性应用**：`gallery_app.dart` 的 `themeAnimationDuration: Duration.zero`，避免整树交叉淡化掉帧；`theme` 200ms 仅用于局部过渡与箭头。
 2. **搜索防抖 280ms**：`gallery_knowledge_search.dart` 属输入调度，不是动效，不纳入 Token。
 3. **首页专用交互**：贴卡示意、分段胶囊、跟随滚动的卡面为既有专用交互，不套页面转场；读卡相关时长（`readResult`／`readMorph`／`readFailure`／`readLoop`）与曲线 `readCurve` 是项目补充值，统一由 Token 承载。
 4. **消息展示时长与读卡模拟计时**：属于业务调度，不套用动效时长。
@@ -483,7 +448,6 @@ Flutter 测试至少覆盖：快速反向（展开、页面、菜单）、返回
 
 ## 10. 版本历史
 
-- **1.2**（2026-12-10）统一居中弹窗动画，补充下拉关闭、弹簧恢复和 JSON 导出模式高度切换。
 - **1.0.1**（2026-11-23）：按 `2.7_spec.md` 全文回写；补齐基础 Token 语义、场景运行规则、中断与反向、无障碍与验证边界；新增实现映射与差异清单。动效参数不变。
   - **1.0.1 内修订（US-009，2026-11-23）**：全量 Token 化落地——新增 `mainTab`／`swipe`／`insert`／`remove`／`highlight`／`readMorph`／`readFailure`／`readLoop`／`readCurve`，补 3.9 列表项与左滑场景，D1／D3／D4／D5 标记已对齐；参数值不变。
 - **1.0**：首版，基础 Token、场景时长与验证边界，随 2.x 界面迁入项目。
