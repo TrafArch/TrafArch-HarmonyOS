@@ -203,7 +203,11 @@ class _GalleryFeedbackHostState extends State<GalleryFeedbackHost>
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    final navigation = GalleryNavigationLayout(media, docked: widget.docked);
+    final navigation = GalleryNavigationLayout(
+      media,
+      docked: widget.docked,
+      sideRail: GalleryNavigationLayout.showsRail(media),
+    );
     final top = navigation.feedbackTop(mainPage: widget.mainPage);
     final bottom =
         media.viewInsets.bottom +
@@ -280,20 +284,14 @@ class _FeedbackSurface extends StatelessWidget {
       ),
       GalleryFeedbackType.info => (
         Icons.info_outline_rounded,
-        Color.alphaBlend(
-          tokens.info.withValues(alpha: .12),
-          tokens.feedbackSurface,
-        ),
-        tokens.info,
+        tokens.infoContainer,
+        tokens.onInfoContainer,
         '提示',
       ),
       GalleryFeedbackType.warning => (
         Icons.warning_amber_rounded,
-        Color.alphaBlend(
-          tokens.warn.withValues(alpha: .12),
-          tokens.feedbackSurface,
-        ),
-        tokens.warn,
+        tokens.warningContainer,
+        tokens.onWarningContainer,
         '警告',
       ),
     };

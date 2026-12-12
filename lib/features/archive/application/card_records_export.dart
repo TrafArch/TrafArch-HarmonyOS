@@ -13,21 +13,8 @@ import '../../../protocols/transit/city_union/city_union_models.dart';
 import '../presentation/archive_record_presenter.dart';
 import '../../trips/local_card_trip_presenter.dart' as local_presenter;
 
-/// Full-batch export uses precisely the same history query as archive detail.
-class ArchiveExportService {
-  final ArchiveHistory history;
-  const ArchiveExportService(this.history);
-
-  Future<String> buildText({DateTime? exportedAt}) async =>
-      buildArchiveHistoryExport(
-        await history.loadAll(),
-        exportedAt: exportedAt,
-      );
-}
-
-/// Transitional formatter for existing callers/fixtures. Parent must supply
-/// histories or switch to ArchiveExportService; the scalar-only path explicitly
-/// labels its incomplete scope and is never presented as a complete export.
+/// Legacy callers may supply only card rows. In that case the exported text
+/// explicitly identifies the missing history.
 String buildCardRecordsExport(
   List<SavedCard> cards, {
   DateTime? exportedAt,
@@ -117,7 +104,8 @@ String buildArchiveHistoryExport(
           (record) =>
               record.cardType == 'localCardTrips' ||
               record.cardType == 'lingnanTong' ||
-              record.cardType == 'shenzhenTong',
+              record.cardType == 'shenzhenTong' ||
+              record.cardType == 'macauPass',
         )
         .toList();
     if (history.records.isEmpty &&
@@ -176,15 +164,36 @@ String buildArchiveHistoryExport(
           currencySymbol: '¥',
           profile: profile,
         );
+        final tft = profile == local_presenter.LocalTripProfile.tft;
+        final count = tft ? trip.tripDelta : null;
+        final change = count == null
+            ? presentation.info.amountText ?? '金额未知'
+            : '次数变化 ${count > 0 ? '+' : ''}$count 次';
         buffer
           ..writeln('  · ${presentation.info.title}')
           ..writeln(
             '    ${presentation.info.timeText ?? '时间未知'}'
-            ' | ${presentation.info.amountText ?? '金额未知'}',
+            ' | $change',
           )
           ..writeln(
             '    来源：${record.batchId}（本地卡 ${presentation.info.sourceLabel}）',
           );
+        if (profile == local_presenter.LocalTripProfile.macau || tft) {
+          for (final field in presentation.info.fields) {
+            if (const {
+              '文件记录号',
+              '卡内交易序号',
+              '交易类型码',
+              '终端 HEX',
+              '目录',
+              '终端类型',
+              '站点',
+              '城市代码',
+            }.contains(field.$1)) {
+              buffer.writeln('    ${field.$1}：${field.$2}');
+            }
+          }
+        }
         if (presentation.info.rawHex case final raw?) {
           buffer.writeln('    原始记录：$raw');
         }

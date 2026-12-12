@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,6 +15,18 @@ import 'package:transit_card_analyzer/gallery/gallery_rail_line_catalog.dart';
 import 'package:transit_card_analyzer/gallery/gallery_theme.dart';
 
 import 'support/gallery_scroll.dart';
+
+class _ObservedTrip extends MapView<String, dynamic> {
+  _ObservedTrip(super.map, this.index, this.formatted);
+  final int index;
+  final Set<int> formatted;
+
+  @override
+  dynamic operator [](Object? key) {
+    if (key == 'entryStation') formatted.add(index);
+    return super[key];
+  }
+}
 
 void main() {
   late GalleryRailLineCatalog bundledRailLineCatalog;
@@ -46,6 +59,49 @@ void main() {
       GalleryApp(controller: controller, railLineCatalog: railLineCatalog),
     );
     await tester.pumpAndSettle();
+  }
+
+  for (final count in [301, 1000]) {
+    testWidgets('large history builds nearby trip rows only ($count)', (
+      tester,
+    ) async {
+      final formatted = <int>{};
+      final sample = controller.trips.first;
+      controller.trips = [
+        for (var i = 0; i < count; i++)
+          _ObservedTrip(
+            {
+              ...sample,
+              'isoDate': '2026-12-07',
+              'date': '12月7日',
+              'entryStation': '入口 $i',
+            },
+            i,
+            formatted,
+          ),
+      ];
+      await mount(tester, railLineCatalog: GalleryRailLineCatalog.empty());
+      final mounted = find
+          .textContaining('入口 ', skipOffstage: false)
+          .evaluate()
+          .length;
+      expect(mounted, inInclusiveRange(1, 16));
+      expect(formatted, hasLength(mounted));
+      expect(find.byKey(const ValueKey('trip-date-12月7日')), findsOneWidget);
+      final scroll = tester
+          .state<ScrollableState>(galleryVerticalScroll())
+          .position;
+      scroll.jumpTo(900);
+      await tester.pumpAndSettle();
+      expect(formatted.length, greaterThan(mounted));
+      expect(formatted.length, lessThan(25));
+      final row = find.textContaining('入口 ').hitTestable().first;
+      final title = tester.widget<Text>(row).data;
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(controller.overlay, GalleryOverlay.trip);
+      expect(controller.selectedTrip?['entryStation'], title);
+    });
   }
 
   testWidgets('trip reference typography bolds stations and trims the clock', (
@@ -264,15 +320,20 @@ void main() {
         },
       );
       await tester.pumpAndSettle();
-      final colour = const Color(0xfff5ab78);
-      expect(
-        find.byWidgetPredicate(
-          (widget) =>
-              widget is DecoratedBox &&
-              (widget.decoration as BoxDecoration).color == colour,
-        ),
-        findsNWidgets(2),
-      );
+      for (final key in ['trip-entry-line-badge', 'trip-exit-line-badge']) {
+        final background = find.descendant(
+          of: find.byKey(ValueKey(key)),
+          matching: find.byType(DecoratedBox),
+        );
+        expect(
+          tester.widget<DecoratedBox>(background).decoration,
+          isA<BoxDecoration>().having(
+            (decoration) => decoration.color,
+            'color',
+            const Color(0xfff5ab78),
+          ),
+        );
+      }
       for (final text in tester.widgetList<Text>(find.text('19号线'))) {
         expect(text.style!.color, Colors.black);
       }
@@ -621,7 +682,7 @@ void main() {
     },
   );
 
-  testWidgets('one-way bus keeps money in its half-modal, not the ticket', (
+  testWidgets('one-way bus shows fare on ticket and balance in sheet', (
     tester,
   ) async {
     final index = controller.trips.indexWhere(
@@ -631,7 +692,7 @@ void main() {
     controller.trips = [
       for (final (i, record) in controller.trips.indexed)
         if (i == index)
-          {...record, 'amount': '¥2.47', 'balanceAfter': '¥61.39'}
+          {...record, 'amount': '−¥2.47', 'balanceAfter': '¥61.39'}
         else
           record,
     ];
@@ -659,15 +720,15 @@ void main() {
     expect(time.style!.fontWeight, FontWeight.w400);
     expect(find.text('公交'), findsWidgets);
     expect(find.text('上海'), findsWidgets);
-    expect(find.text('¥2.47'), findsNothing);
+    expect(find.text('−¥2.47'), findsOneWidget);
     expect(find.text('¥61.39'), findsNothing);
     await tester.ensureVisible(row);
     await tester.tap(row);
     await tester.pumpAndSettle();
     final sheet = find.byKey(const ValueKey('gallery-modal-surface'));
     expect(
-      find.descendant(of: sheet, matching: find.text('¥2.47')),
-      findsOneWidget,
+      find.descendant(of: sheet, matching: find.text('−¥2.47')),
+      findsNWidgets(2),
     );
     expect(
       find.descendant(of: sheet, matching: find.text('¥61.39')),

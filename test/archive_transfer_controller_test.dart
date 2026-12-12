@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +10,7 @@ import 'package:transit_card_analyzer/features/archive/data/app_database.dart';
 import 'package:transit_card_analyzer/features/archive/data/card_repository.dart';
 import 'package:transit_card_analyzer/features/archive/domain/archive_export_options.dart';
 import 'package:transit_card_analyzer/features/archive/domain/card_archive_identity.dart';
+import 'package:transit_card_analyzer/gallery/gallery_archive_spending.dart';
 import 'package:transit_card_analyzer/platform/storage/archive_document_store.dart';
 
 void main() {
@@ -26,6 +28,55 @@ void main() {
     if (!controller.disposed) controller.dispose();
     await controller.finishWrites();
     await db.close();
+  });
+
+  test('字段导入示例仅将通勤卡的一笔确定扣款计入消费统计', () async {
+    final sample = await File('docs/examples/trafarch-records.example.json')
+        .readAsString();
+    for (var i = 0; i < 2; i++) {
+      store.next = PickedArchiveDocument(name: 'example.json', content: sample);
+      await controller.confirmImport((await controller.pickImport())!);
+    }
+    final cards = await repository.getAllCards();
+    expect(cards, hasLength(2));
+    for (final card in cards) {
+      final spending = projectGalleryArchiveSpending(
+        await ArchiveHistory(repository).load(card.id),
+      );
+      if (card.officialName == '示例通勤卡') {
+        expect(spending.format(spending.total), '¥3.00');
+        expect(spending.entries, hasLength(1));
+        expect(spending.daily, {DateTime.utc(2026, 10, 26): 300});
+      } else {
+        expect(card.officialName, '示例城市一卡通');
+        expect(spending.entries, isEmpty);
+      }
+    }
+  });
+
+  test('格式文档中的五字段示例不含来源和记录类型，导入后仍统计三元扣款', () async {
+    final formatGuide = await File('docs/JSON_ARCHIVE_FORMAT.md')
+        .readAsString();
+    final example = RegExp(r'```json\s*([\s\S]*?)\s*```')
+        .firstMatch(formatGuide)!
+        .group(1)!;
+    store.next = PickedArchiveDocument(
+      name: 'five-fields.json',
+      content: example,
+    );
+    await controller.confirmImport((await controller.pickImport())!);
+    final card = (await repository.getAllCards()).single;
+    final history = await ArchiveHistory(repository).load(card.id);
+    expect(history.importedRecords.single.keys.toSet(), {
+      'time',
+      'entry_station',
+      'exit_station',
+      'amount',
+      'currency',
+    });
+    final spending = projectGalleryArchiveSpending(history);
+    expect(spending.format(spending.total), '¥3.00');
+    expect(spending.daily, {DateTime.utc(2026, 10, 26): 300});
   });
 
   test('selected JSON previews without writing, imports and reexports only selected fields', () async {
@@ -72,6 +123,9 @@ void main() {
   test('full backup restores imported rows into a clean database', () async {
     store.next = PickedArchiveDocument(name: 'rows.json', content: _rows());
     await controller.confirmImport((await controller.pickImport())!);
+    const originalName = '东\uFEFF站';
+    final source = (await repository.getAllCards()).single;
+    await repository.renameCard(source.id, originalName);
     await controller.export(
       options: ArchiveExportOptions(mode: ArchiveExportMode.fullBackup),
     );
@@ -79,7 +133,7 @@ void main() {
     final targetStore = _Documents()
       ..next = PickedArchiveDocument(
         name: 'backup.json',
-        content: store.saved!,
+        content: '\uFEFF${store.saved!}',
       );
     final targetRepository = CardRepository(target);
     final restore = ArchiveTransferController(targetRepository, targetStore);
@@ -88,6 +142,7 @@ void main() {
       expect(preview.isPartial, isFalse);
       await restore.confirmImport(preview);
       final restored = (await targetRepository.getAllCards()).single;
+      expect(restored.customName, originalName);
       expect(
         (await ArchiveHistory(targetRepository).load(restored.id))
             .importedRecords,
@@ -98,6 +153,40 @@ void main() {
       await restore.finishWrites();
       await target.close();
     }
+  });
+
+  test('large offline files keep all 1000 rows through preview, field export and backup', () async {
+    final input = jsonDecode(_rows()) as Map<String, dynamic>;
+    input['records'] = [
+      for (var i = 0; i < 1000; i++)
+        {
+          'card_number': '0088',
+          'entry_station': '测试换乘站第$i站（原始记录）',
+          'amount': '2.50',
+        },
+    ];
+    final content = jsonEncode(input);
+    expect(utf8.encode(content).length, greaterThan(65536));
+    store.next = PickedArchiveDocument(name: 'volume.json', content: content);
+    final preview = (await controller.pickImport())!;
+    expect(preview.recordCount, 1000);
+    await controller.confirmImport(preview);
+    await controller.export(
+      options: ArchiveExportOptions(fields: {ArchiveExportField.entryStation}),
+    );
+    final rows = (jsonDecode(store.saved!) as Map)['records'] as List;
+    expect(rows, hasLength(1000));
+    expect(rows.last, {'entry_station': '测试换乘站第999站（原始记录）'});
+    await controller.export(
+      options: ArchiveExportOptions(mode: ArchiveExportMode.fullBackup),
+    );
+    store.next = PickedArchiveDocument(
+      name: 'complete.json',
+      content: store.saved!,
+    );
+    final full = (await controller.pickImport())!;
+    expect(full.result.skippedRecords, 1000);
+    expect(full.isPartial, isFalse);
   });
 
   test(
@@ -191,6 +280,28 @@ void main() {
       expect((await repository.getAllCards()).single.cardFingerprint, 'source');
     },
   );
+
+  test('大文件中最后一条记录损坏时保留原档案且不产生可确认的预览', () async {
+    await repository.saveIdentity(
+      fingerprint: 'untouched',
+      identity: const CardArchiveIdentity(cardType: 'test'),
+    );
+    final input = jsonDecode(_rows()) as Map<String, dynamic>;
+    input['records'] = [
+      {'card_number': '123', 'entry_station': '长' * 24000, 'amount': '2.50'},
+      {'card_number': '456', 'amount': 12},
+    ];
+    store.next = PickedArchiveDocument(
+      name: 'invalid.json',
+      content: jsonEncode(input),
+    );
+    await expectLater(controller.pickImport(), throwsFormatException);
+    expect(
+      (await repository.getAllCards()).single.cardFingerprint,
+      'untouched',
+    );
+    expect(controller.busy, isFalse);
+  });
 }
 
 String _rows() => jsonEncode({

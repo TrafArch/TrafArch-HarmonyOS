@@ -12,4 +12,6 @@
 
 也可以先给上面的命令加 `-PrepareOnly`，然后在 DevEco 直接打开仓库根目录并构建 `entry`。`ohpm install --all` 同样在仓库根目录运行。不再需要打开或维护构建副本。
 
-工具链、SQLite 和设备验收说明见 [鸿蒙构建文档](docs/HARMONY_FLUTTER.md)。
+构建和设备验收见 [鸿蒙构建文档](docs/HARMONY_FLUTTER.md)，设计与数据维护见 [文档索引](docs/README.md)。
+
+悬浮底栏的超椭圆外形和拖选交互参考了 [BettBox 安卓端 GoogleBottomNavBar](https://github.com/appshubcc/Bettbox)。

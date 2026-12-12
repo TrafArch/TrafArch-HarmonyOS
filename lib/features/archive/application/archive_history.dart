@@ -12,8 +12,11 @@ import '../data/app_database.dart';
 import '../domain/card_session_snapshot.dart';
 import '../data/card_repository.dart';
 import '../domain/archive_balance.dart';
+import '../domain/card_types.dart';
 import '../../transit_analysis/balance_interpretation.dart';
 import '../domain/captured_transaction_balance.dart';
+import 'archive_card_expiry.dart';
+import 'macau_pass_archive_record.dart';
 
 enum ArchiveRecordKind { transaction, rail, bus, process }
 
@@ -42,12 +45,14 @@ class ArchiveRecordSource {
   final String path;
   final int capturedParseVersion;
   final Object? provenance;
+  final Object? busDisplay;
   const ArchiveRecordSource(
     this.batchId,
     this.path,
     this.capturedParseVersion,
-    this.provenance,
-  );
+    this.provenance, {
+    this.busDisplay,
+  });
 }
 
 /// A display record keeps its captured context and every batch attribution.
@@ -69,6 +74,47 @@ class ArchiveHistoryRecord {
   DateTime? get time {
     final millis = fields['time'] ?? fields['exitTime'] ?? fields['entryTime'];
     return millis is int ? DateTime.fromMillisecondsSinceEpoch(millis) : null;
+  }
+
+  String? capturedDisplay(String key, {String? side}) =>
+      _displayLabel(fields['capturedDisplay'], key, side) ??
+      agreedBusLabel(key, side: side);
+
+  String? agreedBusLabel(String key, {required String? side}) {
+    if (kind != ArchiveRecordKind.bus || side == null || sources.length < 2) {
+      return null;
+    }
+    final code = switch (key) {
+      'station' ||
+      'locationCityCode' ||
+      'locationCityName' => fields['${side}StationCode'],
+      'line' => fields['${side}LineCode'],
+      _ => null,
+    };
+    if (code is! String || code.trim().isEmpty) return null;
+    // Aggregate sources already agree on the raw endpoint, context and record.
+    // Compare names per field so a disputed station does not hide a known line.
+    if (key == 'locationCityName' &&
+        agreedBusLabel('locationCityCode', side: side) == null) {
+      return null;
+    }
+    return {
+      for (final source in sources) ?_displayLabel(source.busDisplay, key, side),
+    }.singleOrNull;
+  }
+
+  static String? _displayLabel(Object? display, String key, String? side) {
+    final endpoint = display is Map
+        ? (side == null ? display : display[side])
+        : null;
+    if (endpoint is! Map) return null;
+    final cityCode = endpoint['locationCityCode'];
+    if (key == 'locationCityName' &&
+        (cityCode is! String || cityCode.trim().isEmpty)) {
+      return null;
+    }
+    final value = endpoint[key];
+    return value is String && value.trim().isNotEmpty ? value.trim() : null;
   }
 
   bool get isTunionRecharge => switch (kind) {
@@ -95,11 +141,13 @@ class LocalCardHistoryRecord {
   final String cardType;
   final Map<String, dynamic> fields;
   final String batchId;
+  final String? walletCurrencyCode;
 
   const LocalCardHistoryRecord({
     required this.cardType,
     required this.fields,
     required this.batchId,
+    this.walletCurrencyCode,
   });
 }
 
@@ -128,6 +176,43 @@ class ArchiveHistoryResult {
   });
 
   bool get missing => card == null;
+
+  DateTime? get expiryDate {
+    // Batches include the saved summary and are ordered newest first.
+    final primary =
+        latestCapture?.snapshot ?? batches.firstOrNull?.decoded.snapshot;
+    if (primary == null) return null;
+    final date = capturedCardExpiryDate(primary);
+    if (date != null) return date;
+    final context = primary.context;
+    DateTime? lastDate;
+    int? lastObservedAt;
+    for (final batch in batches) {
+      final snapshot = batch.decoded.snapshot;
+      if (snapshot == null) continue;
+      final candidate = snapshot.context;
+      if (context.applicationId != candidate.applicationId) continue;
+      if (context.applicationId?.isNotEmpty != true &&
+          (context.systemId == null ||
+              context.systemId != candidate.systemId ||
+              context.displayCardType != candidate.displayCardType)) {
+        continue;
+      }
+      final observed = capturedCardExpiryDate(snapshot);
+      if (observed == null) continue;
+      // Equivalent reads replace a batch's payload but keep its original readAt.
+      final capturedAt = snapshot.extensions['capturedAt'];
+      final at = capturedAt is String
+          ? DateTime.tryParse(capturedAt)?.millisecondsSinceEpoch ??
+                batch.readAt
+          : batch.readAt;
+      if (lastObservedAt == null || at > lastObservedAt) {
+        lastObservedAt = at;
+        lastDate = observed;
+      }
+    }
+    return lastDate;
+  }
 
   /// Select by capture identity and observation time, never by equal amounts.
   /// A scalar match only validates a source already selected independently.
@@ -212,6 +297,16 @@ class ArchiveHistoryResult {
   /// read may carry a different/unknown wallet context and must not relabel it.
   String? get balanceText {
     final saved = card;
+    if (saved != null && saved.cardType == CardTypes.macauPass) {
+      return archivedMacauBalanceText(saved, balanceSource?.snapshot);
+    }
+    if (saved != null) {
+      final net = archivedOctopusNetBalanceText(
+        saved,
+        latestCapture?.snapshot ?? balanceSource?.snapshot,
+      );
+      if (net != null) return net;
+    }
     if (balanceInterpretation case final interpretation?) {
       return interpretation.accountBalanceText;
     }
@@ -292,6 +387,7 @@ class ArchiveHistory {
   static ArchiveHistoryResult project(
     ArchiveRows rows, {
     int? balanceObservedAt,
+    bool includeRecords = true,
   }) {
     final card = rows.card;
     if (card == null) return const ArchiveHistoryResult(card: null);
@@ -366,7 +462,7 @@ class ArchiveHistory {
       ].firstWhere((key) => fields[key] is int, orElse: () => '');
       if (timeField.isEmpty) continue;
       final identity = sha256.convert(
-        utf8.encode(jsonEncode(_canonical(summary))),
+        utf8.encode(jsonEncode(canonicalArchiveJson(summary))),
       );
       add(
         'retained-summary:$identity',
@@ -384,8 +480,10 @@ class ArchiveHistory {
     return ArchiveHistoryResult(
       card: card,
       batches: List.unmodifiable(batches),
-      records: projectRecords(batches),
-      localCardRecords: projectLocalCardRecords(batches),
+      records: includeRecords ? projectRecords(batches) : const [],
+      localCardRecords: includeRecords
+          ? projectLocalCardRecords(batches)
+          : const [],
       importedRecords: rows.importedRecords,
       cardExtensions: rows.cardExtensions,
       latestCapture: scalar == null
@@ -400,31 +498,87 @@ class ArchiveHistory {
     Iterable<ArchiveBatchEvidence> batches,
   ) {
     final unique = <String, LocalCardHistoryRecord>{};
+    final walletCurrencies = <String, Set<String>>{};
     for (final batch in batches) {
       final snapshot = batch.decoded.snapshot;
       if (snapshot == null) continue;
-      void add(String section, Map<String, dynamic> fields) {
+      final lingnanSlots = <String, Map<int, int>>{};
+      void add(
+        String section,
+        Map<String, dynamic> fields, {
+        Object? walletNumber,
+        Object? walletCurrency,
+      }) {
+        if (section == 'macauPass') {
+          final restored = restoreMacauPassRecord(fields);
+          if (restored == null) return;
+          fields = restored;
+          if (walletNumber is String && walletNumber.isNotEmpty) {
+            fields['walletCardNumber'] = walletNumber;
+          }
+        }
         final raw = fields['rawBody'];
-        final key = jsonEncode(
-          _canonical({
-            'type': section,
-            'profile': ?fields['profile'],
-            'directory': ?fields['directory'],
-            if (fields['directory'] != null)
-              'fileSelector': fields['fileSelector'],
-            'recordNumber': fields['recordNumber'],
-            'rawBody': raw,
-            if (raw == null) 'timestamp': fields['timestamp'],
-          }),
-        );
-        unique.putIfAbsent(
-          key,
-          () => LocalCardHistoryRecord(
+        // The Macau file rotates physical slots. Its complete raw body keeps the
+        // on-card sequence, timestamp, terminal and evidence for other fields.
+        final tft = fields['profile'] == 'tft';
+        final wuhanLog = fields['profile'] == 'wuhan' &&
+            fields['fileSelector'] == 0xC4;
+        final lingnanLog = section == 'lingnanTong' || fields['profile'] == 'lingnan';
+        final hasFullLog = (tft || wuhanLog || lingnanLog) &&
+            raw is List &&
+            raw.length == 23 &&
+            raw.every((b) => b is int && b >= 0 && b <= 255);
+        final directory = fields['directory'];
+        final String key;
+        if (section == 'macauPass') {
+          key = jsonEncode([section, fields['walletCardNumber'], raw]);
+        } else if (lingnanLog && hasFullLog && fields['recordNumber'] is int) {
+          // Slots rotate on reread. Keep the maximum multiplicity witnessed
+          // in one scan if several physical slots contain identical bytes.
+          final identity = jsonEncode(['lingnan', walletNumber, raw]);
+          final slots = lingnanSlots.putIfAbsent(identity, () => {});
+          final occurrence = slots.putIfAbsent(fields['recordNumber'] as int, () => slots.length);
+          key = '$identity:$occurrence';
+        } else if (wuhanLog && hasFullLog) {
+          // A card's WHCTC log rotates slots; the full body includes its sequence.
+          key = jsonEncode(['wuhan', raw]);
+        } else if (tft &&
+            walletNumber is String &&
+            walletNumber.isNotEmpty &&
+            (directory == 'TFT' || directory == '1002') &&
+            hasFullLog) {
+          // Keep the sequence in the full body, even for otherwise identical
+          // purchases in the same second. A physical slot can move on reread.
+          key = jsonEncode(['tft', walletNumber, directory, raw]);
+        } else {
+          key = jsonEncode(
+            canonicalArchiveJson({
+              'type': section,
+              'profile': ?fields['profile'],
+              'directory': ?directory,
+              if (directory != null || tft)
+                'fileSelector': fields['fileSelector'],
+              if (tft) 'walletCardNumber': walletNumber,
+              if (tft && directory == null) 'tripDelta': ?fields['tripDelta'],
+              'recordNumber': fields['recordNumber'],
+              'rawBody': raw,
+              if (raw == null) 'timestamp': fields['timestamp'],
+            }),
+          );
+        }
+        if (tft && walletCurrency is String && walletCurrency.isNotEmpty) {
+          (walletCurrencies[key] ??= {}).add(walletCurrency);
+        }
+        final currency = walletCurrencies[key]?.singleOrNull;
+        final previous = unique[key];
+        if (previous == null || previous.walletCurrencyCode != currency) {
+          unique[key] = LocalCardHistoryRecord(
             cardType: section,
-            fields: Map.unmodifiable(fields),
-            batchId: batch.id,
-          ),
-        );
+            fields: previous?.fields ?? Map.unmodifiable(fields),
+            batchId: previous?.batchId ?? batch.id,
+            walletCurrencyCode: currency,
+          );
+        }
       }
 
       final evidence = snapshot.extensions['applicationEvidence'];
@@ -445,7 +599,6 @@ class ArchiveHistory {
                   primaryLabel == '深圳通',
             'wuhan' => primaryLabel == '武汉通',
             'df1001' || 'beijing' => primaryLabel == '北京互通卡',
-            'macau' => snapshot.extensions['macauPass'] is Map,
             _ => false,
           }) {
             continue;
@@ -458,15 +611,21 @@ class ArchiveHistory {
           }
           projected.add(id);
           for (final row in (payload['records'] as List).whereType<Map>()) {
-            if (id == 'macau' &&
-                row['label'] == '澳门通交易记录' &&
-                row['recordNumber'] != 0) {
-              add('macauPass', Map<String, dynamic>.from(row));
+            if (id == 'macau') {
+              if (row['label'] == '澳门通交易记录') {
+                add(
+                  'macauPass',
+                  Map<String, dynamic>.from(row),
+                  walletNumber: payload['cardNumber'] ?? app['cardNumber'],
+                );
+              }
             } else if (row['type'] == 2) {
-              add('localCardTrips', {
-                ...Map<String, dynamic>.from(row),
-                'profile': id,
-              });
+              add(
+                'localCardTrips',
+                {...Map<String, dynamic>.from(row), 'profile': id},
+                walletNumber: payload['cardNumber'] ?? app['cardNumber'],
+                walletCurrency: payload['currencyCode'],
+              );
             }
           }
         }
@@ -504,9 +663,23 @@ class ArchiveHistory {
                 fields['profile'] = 'shenzhen';
               case '武汉通':
                 fields['profile'] = 'wuhan';
+              case '天府通':
+                fields['profile'] = 'tft';
             }
           }
-          add(section, fields);
+          // Older standalone TFT captures kept the monetary unit on the
+          // snapshot. A different primary application cannot supply it.
+          final primaryTft =
+              section == 'localCardTrips' &&
+              primaryLabel == '天府通' &&
+              snapshot.context.systemId == CardParserIds.localCard &&
+              snapshot.context.minorUnitDigits == 2;
+          add(
+            section,
+            fields,
+            walletNumber: payload['cardNumber'],
+            walletCurrency: primaryTft ? snapshot.context.currencyCode : null,
+          );
         }
       }
     }
@@ -583,7 +756,7 @@ class ArchiveHistory {
               ? capturedTransactionBalance(fields, snapshot.parseVersion)
               : null;
           final key = jsonEncode(
-            _canonical({
+            canonicalArchiveJson({
               'kind': section.key,
               if (preserveOccurrences) 'occurrence': [batch.id, path],
               // v8 persists a source flag that older writers omitted. Compare
@@ -634,16 +807,24 @@ class ArchiveHistory {
             cardCityCode: snapshot.cardCityCode,
             sources: List.unmodifiable([
               ...?previous?.sources,
-              ArchiveRecordSource(batch.id, path, snapshot.parseVersion, {
-                'referencePackages': captured.referencePackages,
-                'record': section.value == ArchiveRecordKind.process
-                    ? _withPhysicalProcessSlot(
-                        capturedProvenance,
-                        fields,
-                        recoveredProcessSlots[_evidenceHex(fields['rawHex'])],
-                      )
-                    : capturedProvenance,
-              }),
+              ArchiveRecordSource(
+                batch.id,
+                path,
+                snapshot.parseVersion,
+                {
+                  'referencePackages': captured.referencePackages,
+                  'record': section.value == ArchiveRecordKind.process
+                      ? _withPhysicalProcessSlot(
+                          capturedProvenance,
+                          fields,
+                          recoveredProcessSlots[_evidenceHex(fields['rawHex'])],
+                        )
+                      : capturedProvenance,
+                },
+                busDisplay: section.value == ArchiveRecordKind.bus
+                    ? fields['capturedDisplay']
+                    : null,
+              ),
             ]),
           );
         }
@@ -830,11 +1011,12 @@ String _bytesHex(List<int> bytes) => bytes
     .map((byte) => byte.toRadixString(16).padLeft(2, '0').toUpperCase())
     .join();
 
-Object? _canonical(Object? value) {
+/// Sorts object keys recursively before hashing archived evidence.
+Object? canonicalArchiveJson(Object? value) {
   if (value is Map<String, dynamic>) {
     final keys = value.keys.toList()..sort();
-    return {for (final key in keys) key: _canonical(value[key])};
+    return {for (final key in keys) key: canonicalArchiveJson(value[key])};
   }
-  if (value is List) return value.map(_canonical).toList();
+  if (value is List) return value.map(canonicalArchiveJson).toList();
   return value;
 }

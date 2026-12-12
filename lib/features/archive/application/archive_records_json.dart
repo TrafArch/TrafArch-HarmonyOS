@@ -1,18 +1,22 @@
 import 'dart:convert';
 
+import '../../../protocols/transit/local/cards/macau_pass_card.dart';
 import '../../../protocols/transit/city_union/city_union_models.dart';
 import '../../../protocols/transit/tunion/tunion_models.dart';
 import '../../../protocols/transit/tunion/tunion_trip_matcher.dart';
 import '../data/app_database.dart';
+import '../data/tu_reader_backup.dart';
 import '../domain/archive_context.dart';
 import '../domain/archive_export_options.dart';
 import '../domain/captured_cycle_money.dart';
 import '../domain/card_name_extension.dart';
 import '../presentation/archive_record_presenter.dart';
+import '../presentation/shanghai_archive_mirrored_records.dart';
 import '../../trips/local_card_trip_presenter.dart';
 import 'archive_history.dart';
 import 'cu_archive_projection.dart';
 import 'suica_archive_projection.dart';
+import 'tu_reader_location.dart';
 
 /// A field-limited document contains no hidden restore payload or identifiers.
 class ArchiveRecordsDocument {
@@ -42,7 +46,10 @@ String encodeArchiveRecords(
   final ordered = ArchiveExportField.values.where(fields.contains).toList();
   final selected = [
     for (final record in records)
-      {for (final field in ordered) field.key: record[field.key]},
+      {
+        for (final field in ordered)
+          if (record.containsKey(field.key)) field.key: record[field.key],
+      },
   ];
   // Validate field types before encoding; no fallback stringifies an object
   // that could carry private evidence through a selected, seemingly scalar key.
@@ -67,6 +74,10 @@ ArchiveRecordsDocument decodeArchiveRecords(String content) {
   final decoded = jsonDecode(
     content.startsWith('\uFEFF') ? content.substring(1) : content,
   );
+  return archiveRecordsFromJson(decoded);
+}
+
+ArchiveRecordsDocument archiveRecordsFromJson(Object? decoded) {
   if (decoded is! Map<String, dynamic> ||
       decoded['format'] != ArchiveRecordsDocument.format ||
       decoded['version'] != ArchiveRecordsDocument.version) {
@@ -132,16 +143,30 @@ List<Map<String, dynamic>> projectArchiveRecords(
   for (final history in histories) {
     final card = history.card;
     if (card == null) continue;
-    final transactions = <ArchiveHistoryRecord, _TransactionRow>{};
-    for (final record in history.records) {
-      if (record.kind == ArchiveRecordKind.transaction) {
-        transactions[record] = _TransactionRow(record, _tuRow(card, record));
+    final wallets = <(TuReaderWalletKey, String?, Map<String, dynamic>)>[];
+    void witness(String aid, int sfi, Object? raw, Map<String, dynamic> row) {
+      if (history.importedRecords.isEmpty) return;
+      final hex = tuReaderHex(raw);
+      if (hex != null) {
+        wallets.add(((aid, sfi, hex), tuReaderDay(row['time']), row));
       }
     }
-    final links = _SavedLinks(transactions.values);
+
+    final transactions = <ArchiveHistoryRecord, List<_TransactionRow>>{
+      for (final record in history.records)
+        if (record.kind == ArchiveRecordKind.transaction)
+          record: [
+            for (final batches in _slotBatches(record.sources))
+              _TransactionRow(record, _tuRow(card, record), batches),
+          ],
+    };
+    final links = _SavedLinks(transactions.values.expand((rows) => rows));
     for (final record in history.records) {
       if (record.kind == ArchiveRecordKind.transaction) {
-        result.add(transactions[record]!.row);
+        for (final transaction in transactions[record]!) {
+          witness('A000000632010105', 0x18, record.fields['rawHex'], transaction.row);
+          result.add(transaction.row);
+        }
         continue;
       }
       if (record.kind == ArchiveRecordKind.process) {
@@ -152,6 +177,7 @@ List<Map<String, dynamic>> projectArchiveRecords(
         if (recipients != null) {
           for (final recipient in recipients) {
             recipient.addSource('0x1E');
+            witness('A000000632010105', 0x1e, record.fields['rawHex'], recipient.row);
             _copyMissing(recipient.row, _tuRow(card, record), const [
               'entry_time',
               'exit_time',
@@ -167,15 +193,19 @@ List<Map<String, dynamic>> projectArchiveRecords(
           }
           continue;
         }
-        result.add(_tuRow(card, record));
+        final row = _tuRow(card, record);
+        witness('A000000632010105', 0x1e, record.fields['rawHex'], row);
+        result.add(row);
         continue;
       }
+      final original = _tuRow(card, record);
       final sides = <String>[
         for (final side in ['entry', 'exit'])
-          if (record.fields['${side}Time'] is int) side,
+          if (original['${side}_time'] != null &&
+              record.fields['${side}Time'] is int)
+            side,
       ];
       final remaining = sides.toSet();
-      final original = _tuRow(card, record);
       for (final side in sides) {
         final key = tunionDisplayKey(
           '1A-${record.kind == ArchiveRecordKind.rail ? 'rail' : 'bus'}-${side == 'entry'}',
@@ -186,8 +216,23 @@ List<Map<String, dynamic>> projectArchiveRecords(
           _text(record.fields['${side}TerminalId']),
           _text(record.fields['rawHex']),
         );
-        final recipients = links.consume(record, key);
-        if (recipients == null) continue;
+        // A display link alone does not resolve conflicting monetary evidence.
+        final recipients = links.consume(
+          record,
+          key,
+          exitFare: side == 'exit' && original['amount_raw'] != null
+              ? original
+              : null,
+        );
+        if (recipients == null) {
+          if (side == 'exit' &&
+              links.coversRepeatedExit(record, key, original)) {
+            // A partial reread keeps its independent display evidence. The same
+            // charge already has a wallet row in the original linked capture.
+            original['amount'] = null;
+          }
+          continue;
+        }
         remaining.remove(side);
         for (final recipient in recipients) {
           recipient.addSource('0x1A');
@@ -221,15 +266,23 @@ List<Map<String, dynamic>> projectArchiveRecords(
       result.add(original);
     }
     final cu = projectCuArchive(history);
+    final cnyTransactions = cu.transactionsInCnyFen(history.batches);
+    final mirrors = partitionShanghaiArchiveMirroredRecords(
+      history: history,
+      cityUnion: cu,
+    ).mirrored.toSet();
     for (final view in cu.transactions) {
       final record = view.record;
       final location = view.location.value;
       final utc = view.transactionTime?.toUtc();
       // The CU projection explicitly interpreted its card civil time at UTC+08.
       final civil = utc?.add(const Duration(hours: 8));
-      result.add({
+      final cny = cnyTransactions.contains(view);
+      final amount = view.interpretedAmountFen;
+      final mirrored = mirrors.contains(view);
+      final row = {
         ..._base(card),
-        'record_type': view.kindLabel,
+        'record_type': mirrored ? '${view.kindLabel}（镜像记录）' : view.kindLabel,
         'source':
             'CU 0x${record.sfi.toRadixString(16).toUpperCase().padLeft(2, '0')}',
         'time': civil == null ? null : '${_civilText(civil)}+08:00',
@@ -238,16 +291,27 @@ List<Map<String, dynamic>> projectArchiveRecords(
         'station_code': location?.stationCode,
         'line': location?.line,
         'line_code': location?.lineCode,
+        'amount':
+            !mirrored &&
+                cny &&
+                amount != null &&
+                view.qingdaoMetro?.isEntry != true
+            ? _decimal(amount, 2)
+            : null,
         'amount_raw': record.amountRaw.toString(),
-        'amount_unit': 'unknown',
+        'amount_unit': cny ? '10^-2 CNY' : 'unknown',
+        'currency': cny ? 'CNY' : null,
         'city': view.regionCode,
         'terminal': record.terminalHex,
-      });
+      };
+      witness('A00000000386980701', record.sfi, record.rawHex, row);
+      result.add(row);
     }
     for (final record in history.localCardRecords) {
       if (record.cardType != 'localCardTrips' &&
           record.cardType != 'lingnanTong' &&
-          record.cardType != 'shenzhenTong') {
+          record.cardType != 'shenzhenTong' &&
+          record.cardType != 'macauPass') {
         continue;
       }
       final profile = localTripProfileOf(
@@ -261,30 +325,76 @@ List<Map<String, dynamic>> projectArchiveRecords(
         currencySymbol: '¥',
         profile: profile,
       );
+      final macau = profile == LocalTripProfile.macau;
+      final tft = profile == LocalTripProfile.tft;
+      final monetary =
+          trip.tripDelta == null &&
+          (!tft || isTftCnyPurseRecord(trip, record.walletCurrencyCode));
+      final utc8 = macau || (tft && trip.timestamp.isUtc);
+      final kind = localTripKindLabel(trip, profile: profile);
+      final time = presentation.info.timeText;
+      final amount = macau
+          ? MacauPassCard.amountMinor(trip)
+          : trip.tripDelta ?? trip.balanceDelta;
       result.add({
         ..._base(card),
-        'record_type': localTripKindLabel(trip, profile: profile),
+        'record_type': switch (profile) {
+          LocalTripProfile.macau when kind == '交易' =>
+            '$kind（0x${trip.posType.toRadixString(16).padLeft(2, '0').toUpperCase()}）',
+          LocalTripProfile.tft when presentation.info.category != null =>
+            '${presentation.info.category} · $kind',
+          _ => kind,
+        },
         'source': presentation.info.sourceLabel,
-        'time': presentation.info.timeText,
-        'time_basis': profile == LocalTripProfile.lingnan
-            ? '年份推断，秒未知'
-            : '卡内时间，时区未核实',
-        'amount': presentation.info.amountText,
-        'amount_raw': (trip.tripDelta ?? trip.balanceDelta).toString(),
-        'amount_unit': trip.tripDelta == null ? '分' : '次',
-        'currency': trip.tripDelta == null ? 'CNY' : null,
+        'time': utc8 && time != null ? '$time+08:00' : time,
+        'time_basis': switch (profile) {
+          _ when utc8 => time == null ? 'unknown' : 'UTC+08:00',
+          LocalTripProfile.tft when time == null => 'unknown',
+          LocalTripProfile.lingnan => '年份推断，秒未知',
+          _ => '卡内时间，时区未核实',
+        },
+        'amount': monetary && amount != null && (macau || amount != 0)
+            ? _decimal(amount, 2)
+            : null,
+        'amount_raw': amount?.toString(),
+        'amount_unit': trip.tripDelta != null
+            ? '次'
+            : monetary
+            ? '分'
+            : 'unknown',
+        'currency': macau
+            ? 'MOP'
+            : monetary
+            ? 'CNY'
+            : null,
         'terminal': trip.terminalHex,
+        if (tft && trip.terminalCarrier != null) ...{
+          'station': presentation.journeyEvent?.endpoint.station,
+          if (trip.cityCode == 6100) 'city': '6100',
+        },
       });
     }
     for (final record in projectSuicaArchive(history).records) {
       result.add({..._base(card), ..._suicaRow(record)});
     }
-    // Imported fields remain exactly as captured; a current card label or
-    // observation must not silently fill a field omitted by the export owner.
-    for (final row in history.importedRecords) {
+    // TU-Reader stores the name on the card. Field-only JSON retains its
+    // original omissions, including intentionally omitted identifying fields.
+    final matches = pairTuReaderWalletRows(wallets, history.importedRecords);
+    for (final (index, row) in history.importedRecords.indexed) {
+      if (matches[index] case final native?) {
+        _copyMissing(native, row, const ['station', 'station_code', 'line', 'line_code', 'city']);
+        continue;
+      }
+      final fromTuReader = tuReaderOriginals(row).isNotEmpty;
       result.add({
+        if (fromTuReader) 'card_name': card.displayName,
         for (final field in ArchiveExportField.values)
           if (row.containsKey(field.key)) field.key: row[field.key],
+        if (fromTuReader)
+          'amount': switch (row['tu_reader_amount_fen']) {
+            final int fen when row['currency'] == 'CNY' => _decimal(fen, 2),
+            _ => null,
+          },
       });
     }
   }
@@ -411,6 +521,28 @@ Map<String, dynamic> _tuRow(SavedCard card, ArchiveHistoryRecord record) {
       cycleMoney?.balanceFen ?? archiveRecordBalanceFen(record);
   // TU18 snapshots retain the type label rather than rawType. Only its exact
   // captured recharge label confirms credit; consume:false alone does not.
+  final staleRailExit =
+      record.kind == ArchiveRecordKind.rail && fields['status'] == 1;
+  var entryTime = isRecharge
+      ? null
+      : _time(fields, 'entryTime', record.context);
+  var exitTime = isRecharge || staleRailExit
+      ? null
+      : _time(fields, 'exitTime', record.context);
+  if ((record.kind == ArchiveRecordKind.bus ||
+          record.kind == ArchiveRecordKind.rail) &&
+      entryTime != null &&
+      exitTime != null) {
+    final start = _withRecordedOffset(entryTime, fields, 'entryTime');
+    final end = _withRecordedOffset(exitTime, fields, 'exitTime');
+    // Two local clocks can span a DST change. Keep the pair comparable
+    // when only one of their conversion offsets can be verified.
+    if (entryTime.basis != exitTime.basis ||
+        (start != entryTime && end != exitTime)) {
+      entryTime = start;
+      exitTime = end;
+    }
+  }
   final bool? debit = switch (record.kind) {
     ArchiveRecordKind.transaction =>
       isRecharge
@@ -424,13 +556,19 @@ Map<String, dynamic> _tuRow(SavedCard card, ArchiveHistoryRecord record) {
           : process?.isRecharge == true
           ? false
           : null,
-    ArchiveRecordKind.rail || ArchiveRecordKind.bus => true,
+    // An in-progress rail record can retain the previous ride's exit fields.
+    ArchiveRecordKind.rail when fields['status'] == 1 => null,
+    ArchiveRecordKind.rail when fields['status'] == 2 => true,
+    ArchiveRecordKind.rail => exitTime != null ? true : null,
+    ArchiveRecordKind.bus =>
+      _busExitSupportsFare(fields, entryTime, exitTime) ? true : null,
   };
   final amount = displayedAmount is int && debit != null
       ? (debit && displayedAmount > 0 ? -displayedAmount : displayedAmount)
       : null;
   final knownSide = isRecharge ? null : _knownSide(record, process);
   final time = _time(fields, 'time', record.context);
+  final bases = {?time?.basis, ?entryTime?.basis, ?exitTime?.basis};
   final row = <String, dynamic>{
     ..._base(card),
     'record_type': isRecharge
@@ -449,28 +587,32 @@ Map<String, dynamic> _tuRow(SavedCard card, ArchiveHistoryRecord record) {
         : record.kind == ArchiveRecordKind.process
         ? 'TU 0x1E'
         : 'TU 0x1A',
-    'time': time,
-    'time_basis': _timeBasis(fields, record.context),
+    'time': time?.text,
+    'time_basis': bases.singleOrNull ?? 'unknown',
     if (!isRecharge) ...{
-      'entry_time': _time(fields, 'entryTime', record.context),
-      'exit_time': _time(fields, 'exitTime', record.context),
-      'entry_station': _text(fields['entryStationName']),
-      'exit_station': _text(fields['exitStationName']),
-      'entry_station_code': _identifier(
-        fields['entryStationId'] ?? fields['entryStationCode'],
-      ),
-      'exit_station_code': _identifier(
-        fields['exitStationId'] ?? fields['exitStationCode'],
-      ),
-      'entry_line': _text(fields['entryLineName']),
-      'exit_line': _text(fields['exitLineName']),
-      'entry_line_code': _identifier(fields['entryLineCode']),
-      'exit_line_code': _identifier(fields['exitLineCode']),
-      'station': _text(fields['stationLabel']),
+      'entry_time': entryTime?.text,
+      'exit_time': exitTime?.text,
+      for (final side in ['entry', if (!staleRailExit) 'exit']) ...{
+        '${side}_station':
+            record.capturedDisplay('station', side: side) ??
+            _text(fields['${side}StationName']),
+        '${side}_station_code': _identifier(
+          fields['${side}StationId'] ?? fields['${side}StationCode'],
+        ),
+        '${side}_line':
+            record.capturedDisplay('line', side: side) ??
+            _text(fields['${side}LineName']),
+        '${side}_line_code': _identifier(fields['${side}LineCode']),
+      },
+      'station':
+          record.capturedDisplay('station') ?? _text(fields['stationLabel']),
       'station_code':
           (location is Map ? _identifier(location['stationCode']) : null) ??
           codedProcess?.stationCode,
-      'line': _text(fields['lineLabel']) ?? _text(fields['lineName']),
+      'line':
+          record.capturedDisplay('line') ??
+          _text(fields['lineLabel']) ??
+          _text(fields['lineName']),
       'line_code':
           (location is Map ? _identifier(location['lineCode']) : null) ??
           codedProcess?.lineCode,
@@ -488,8 +630,8 @@ Map<String, dynamic> _tuRow(SavedCard card, ArchiveHistoryRecord record) {
     'city': _text(fields['cityName']) ?? _text(fields['cityCode']),
     'terminal': _text(fields['terminalId']),
   };
-  if (knownSide != null) {
-    row['${knownSide}_time'] ??= time;
+  if (knownSide != null && !(knownSide == 'exit' && staleRailExit)) {
+    row['${knownSide}_time'] ??= time?.text;
     row['${knownSide}_station'] ??= row['station'];
     row['${knownSide}_station_code'] ??= row['station_code'];
     row['${knownSide}_line'] ??= row['line'];
@@ -511,40 +653,134 @@ String? _knownSide(ArchiveHistoryRecord record, TUnionTripRecord? process) {
   };
 }
 
-String? _time(Map<String, dynamic> fields, String key, ArchiveContext context) {
-  final captured = fields['capturedTimes'];
-  final representation = captured is Map ? captured[key] : null;
-  final civil = representation is Map ? representation['civil'] : null;
-  if (civil is String &&
-      RegExp(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$')
-          .hasMatch(civil)) {
-    return civil;
-  }
-  final epoch = fields[key];
-  if (epoch is! int || epoch < -8640000000000000 || epoch > 8640000000000000) {
-    return null;
-  }
-  final utc = DateTime.fromMillisecondsSinceEpoch(epoch, isUtc: true);
-  final offset = context.timeZoneOffsetMinutes;
-  if (offset == null) return utc.toIso8601String();
-  if (offset < -1440 || offset > 1440) return null;
-  final shifted = epoch + offset * 60000;
-  if (shifted < -8640000000000000 || shifted > 8640000000000000) return null;
-  final local = DateTime.fromMillisecondsSinceEpoch(shifted, isUtc: true);
-  return '${_civilText(local)}${_offset(offset)}';
+bool _busExitSupportsFare(
+  Map<String, dynamic> fields,
+  _ExportTime? entry,
+  _ExportTime? exit,
+) {
+  if (exit == null) return false;
+  if (entry == null) return true;
+  final start = _storedEpoch(fields['entryTime']);
+  final end = _storedEpoch(fields['exitTime']);
+  if (start != null && end != null) return end >= start;
+  return archiveExitSupportsFare(entry.text, exit.text);
 }
 
-String _timeBasis(Map<String, dynamic> fields, ArchiveContext context) {
+/// A field document has no hidden epoch or capture offset. Compare instants
+/// or two civil clocks; importing on a different phone must give the same fare.
+bool archiveExitSupportsFare(Object? entryText, Object? exitText) {
+  if (exitText is! String) return false;
+  final exit = DateTime.tryParse(exitText);
+  if (exit == null) return false;
+  if (entryText == null) return true;
+  if (entryText is! String) return false;
+  final entry = DateTime.tryParse(entryText);
+  if (entry == null || entry.isUtc != exit.isUtc) return false;
+  if (entry.isUtc) return !exit.isBefore(entry);
+  // Parse both original wall clocks on the same neutral timeline, including
+  // civil times that would be skipped by daylight saving on the import device.
+  DateTime? wall(String text) =>
+      DateTime.tryParse('${text}Z') ?? DateTime.tryParse('${text}T00:00:00Z');
+  final start = wall(entryText);
+  final end = wall(exitText);
+  return start != null && end != null && !end.isBefore(start);
+}
+
+typedef _ExportTime = ({String text, String basis});
+
+final _civilIso = RegExp(
+  r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,6})?'
+  r'(Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?$',
+);
+
+// Retain the original civil display and its unverified basis.
+// Only publish a conversion offset if the capture itself verifies it.
+_ExportTime _withRecordedOffset(
+  _ExportTime clock,
+  Map<String, dynamic> fields,
+  String key,
+) {
+  if (clock.basis != 'card_local_unverified') return clock;
   final captured = fields['capturedTimes'];
-  if (captured is Map &&
-      captured.values.any((v) => v is Map && v['civil'] is String)) {
-    return 'card_local_unverified';
+  final source = captured is Map ? captured[key] : null;
+  final offset = source is Map ? source['conversionOffsetMinutes'] : null;
+  if (offset is! int || offset < -840 || offset > 840) return clock;
+  final epoch = fields[key];
+  final text = '${clock.text}${_offset(offset)}';
+  return epoch is int &&
+          DateTime.tryParse(text)?.millisecondsSinceEpoch == epoch
+      ? (text: text, basis: clock.basis)
+      : clock;
+}
+
+_ExportTime? _capturedTime(Object? representation, Object? epoch) {
+  if (representation is! Map) return null;
+  final civil = representation['civil'];
+  if (civil is! String) return null;
+  final match = _civilIso.firstMatch(civil);
+  if (match == null) return null;
+  // DateTime.tryParse normalizes invalid dates such as February 30.
+  final wall = match[1]!;
+  final date = DateTime.tryParse('${wall}Z');
+  if (date == null || _civilText(date) != wall) return null;
+  final zone = match[2];
+  final utc =
+      representation['basis'] == 'utc' || representation['isUtc'] == true;
+  final local =
+      representation['basis'] == 'parser-local-unverified' ||
+      representation['isUtc'] == false;
+  if ((utc || zone == 'Z') && local) return null;
+  if (zone == null && !utc) {
+    return (text: civil, basis: 'card_local_unverified');
   }
-  if (!['time', 'entryTime', 'exitTime'].any((key) => fields[key] is int)) {
-    return 'unknown';
+
+  final offset = zone == null || zone == 'Z' ? '+00:00' : zone;
+  if (utc && offset != '+00:00') return null;
+  final capturedOffset = representation['conversionOffsetMinutes'];
+  if (capturedOffset != null &&
+      (capturedOffset is! int || _offset(capturedOffset) != offset)) {
+    return null;
   }
+  final text = zone == null ? '${civil}Z' : civil;
+  final instant = DateTime.tryParse(text);
+  if (instant == null ||
+      (epoch is int && instant.millisecondsSinceEpoch != epoch)) {
+    return null;
+  }
+  return (text: text, basis: 'UTC$offset');
+}
+
+// Zero by itself is the old unknown-time sentinel.
+int? _storedEpoch(Object? value) =>
+    value is int &&
+        value != 0 &&
+        value >= -8640000000000000 &&
+        value <= 8640000000000000
+    ? value
+    : null;
+
+_ExportTime? _time(
+  Map<String, dynamic> fields,
+  String key,
+  ArchiveContext context,
+) {
+  final captured = fields['capturedTimes'];
+  final epoch = fields[key];
+  final clock = _capturedTime(captured is Map ? captured[key] : null, epoch);
+  if (clock != null) return clock;
+  final stored = _storedEpoch(epoch);
+  if (stored == null) return null;
+  final utc = DateTime.fromMillisecondsSinceEpoch(stored, isUtc: true);
   final offset = context.timeZoneOffsetMinutes;
-  return offset == null ? 'stored_epoch_unverified' : 'UTC${_offset(offset)}';
+  if (offset == null) {
+    return (text: utc.toIso8601String(), basis: 'stored_epoch_unverified');
+  }
+  if (offset < -1440 || offset > 1440) return null;
+  final shifted = stored + offset * 60000;
+  if (shifted < -8640000000000000 || shifted > 8640000000000000) return null;
+  final local = DateTime.fromMillisecondsSinceEpoch(shifted, isUtc: true);
+  final suffix = _offset(offset);
+  return (text: '${_civilText(local)}$suffix', basis: 'UTC$suffix');
 }
 
 String _decimal(int value, int digits) {
@@ -604,10 +840,32 @@ void _copyMissing(
   }
 }
 
+// Each ordinal is one physical occurrence within a read. The same ordinal in
+// another batch is a reread and shares a row, with links scoped to its batches.
+List<List<String>> _slotBatches(List<ArchiveRecordSource> sources) {
+  final slots = <List<String>>[[]];
+  final counts = <String, int>{};
+  for (final source in sources) {
+    final index = counts[source.batchId] ?? 0;
+    if (index == slots.length) slots.add([]);
+    slots[index].add(source.batchId);
+    counts[source.batchId] = index + 1;
+  }
+  return slots;
+}
+
 class _TransactionRow {
-  _TransactionRow(this.record, this.row);
+  _TransactionRow(this.record, this.row, this.batches);
+  final List<String> batches;
   final ArchiveHistoryRecord record;
   final Map<String, dynamic> row;
+  bool matchesExitFare(int epoch, Map<String, dynamic> fare) =>
+      row['time'] != null &&
+      record.fields['time'] == epoch &&
+      row['amount_raw'] == fare['amount_raw'] &&
+      row['amount'] == fare['amount'] &&
+      row['currency'] == fare['currency'] &&
+      row['amount_unit'] == fare['amount_unit'];
   final linked = <String>{};
   void addSource(String file) {
     linked.add(file);
@@ -630,10 +888,15 @@ class _SavedLinks {
       if (fields['displayProcessKey'] == null && matched != null) {
         keys.add(cycleDisplayKey(matched));
       }
-      for (final batch
-          in transaction.record.sources
-              .map((source) => source.batchId)
-              .toSet()) {
+      for (final batch in transaction.batches) {
+        final applicationKey = fields['displayApplicationKey'];
+        if (!isRecharge && applicationKey is String) {
+          _uniqueApplicationLinks.update(
+            (batch, applicationKey),
+            (_) => null,
+            ifAbsent: () => transaction,
+          );
+        }
         for (final key in keys) {
           (_byBatch.putIfAbsent(batch, () => {}).putIfAbsent((
             key,
@@ -644,14 +907,71 @@ class _SavedLinks {
     }
   }
   final _byBatch = <String, Map<(String, bool), List<_TransactionRow>>>{};
+  // Null marks an ambiguous key. This index retains the captured links after
+  // the separate display queues have consumed their matching observations.
+  final _uniqueApplicationLinks = <(String, String), _TransactionRow?>{};
 
-  Set<_TransactionRow>? consume(ArchiveHistoryRecord record, String key) {
+  bool coversRepeatedExit(
+    ArchiveHistoryRecord record,
+    String key,
+    Map<String, dynamic> application,
+  ) {
+    final amount = application['amount'];
+    if (amount is! String ||
+        !amount.startsWith('-') ||
+        record.context.applicationId?.isNotEmpty != true ||
+        _text(record.fields['rawHex']) == null ||
+        record.sources.length < 2) {
+      return false;
+    }
+    final batches = <String>{};
+    final candidates = <_TransactionRow>{};
+    var partialRead = false;
+    for (final source in record.sources) {
+      // An aggregate with repeated slots in a single capture cannot identify
+      // which physical occurrence is covered by this transaction.
+      if (!batches.add(source.batchId)) return false;
+      final link = (source.batchId, key);
+      if (!_uniqueApplicationLinks.containsKey(link)) {
+        partialRead = true;
+        continue;
+      }
+      final row = _uniqueApplicationLinks[link];
+      if (row == null) return false;
+      candidates.add(row);
+    }
+    final wallet = candidates.singleOrNull;
+    return partialRead &&
+        wallet != null &&
+        wallet.matchesExitFare(record.fields['exitTime'] as int, application) &&
+        wallet.record.fields['isEntry'] != true &&
+        wallet.record.context.systemId == record.context.systemId &&
+        wallet.record.context.applicationId == record.context.applicationId;
+  }
+
+  Set<_TransactionRow>? consume(
+    ArchiveHistoryRecord record,
+    String key, {
+    Map<String, dynamic>? exitFare,
+  }) {
     final link = (key, record.isTunionRecharge);
     final batches = record.sources.map((source) => source.batchId).toSet();
-    if (batches.isEmpty ||
-        !batches.every((batch) => _byBatch[batch]?[link]?.isNotEmpty == true)) {
-      return null;
+    if (batches.isEmpty) return null;
+    final matches = <(List<_TransactionRow>, int)>[];
+    for (final batch in batches) {
+      final queue = _byBatch[batch]?[link];
+      if (queue == null || queue.isEmpty) return null;
+      final index = exitFare == null
+          ? 0
+          : queue.indexWhere(
+              (row) => row.matchesExitFare(
+                record.fields['exitTime'] as int,
+                exitFare,
+              ),
+            );
+      if (index < 0) return null;
+      matches.add((queue, index));
     }
-    return {for (final batch in batches) _byBatch[batch]![link]!.removeAt(0)};
+    return {for (final (queue, index) in matches) queue.removeAt(index)};
   }
 }

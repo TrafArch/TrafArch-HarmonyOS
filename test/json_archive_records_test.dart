@@ -7,6 +7,7 @@ import 'package:transit_card_analyzer/features/archive/application/cu_archive_pr
 import 'package:transit_card_analyzer/features/archive/data/app_database.dart';
 import 'package:transit_card_analyzer/features/archive/domain/archive_export_options.dart';
 import 'package:transit_card_analyzer/features/archive/domain/card_session_snapshot.dart';
+import 'package:transit_card_analyzer/gallery/gallery_archive_spending.dart';
 import 'package:transit_card_analyzer/protocols/transit/card_parser.dart';
 import 'package:transit_card_analyzer/features/reference_data/domain/reference_match.dart';
 import 'package:transit_card_analyzer/features/reference_data/domain/station_codes.dart';
@@ -16,7 +17,44 @@ import 'package:transit_card_analyzer/protocols/transit/city_union/city_union_mo
 import 'package:transit_card_analyzer/protocols/transit/tunion/tunion_models.dart';
 import 'package:transit_card_analyzer/protocols/transit/tunion/tunion_trip_matcher.dart';
 
+import 'support/archive_field_round_trip.dart';
+
 void main() {
+  test('精简票价再次按默认字段导出保留缺列与显式空值的区别', () async {
+    final original = await reimportArchiveFields(
+      CardSessionSnapshot(
+        context: const ArchiveContext(currencyCode: 'CNY', minorUnitDigits: 2),
+        rails: [
+          TransitRecord(
+            statusCode: 2,
+            exitTime: DateTime.utc(2026, 10, 2),
+            exitAmountFen: 300,
+          ),
+        ],
+      ).encode(),
+      fields: {
+        ArchiveExportField.source,
+        ArchiveExportField.amount,
+        ArchiveExportField.currency,
+      },
+    );
+    expect(projectGalleryArchiveSpending(original).total, 300);
+    final rows = projectArchiveRecords([original]);
+    final exported = encodeArchiveRecords([
+      rows.single,
+      {...rows.single, 'exit_time': null},
+    ], fields: ArchiveExportOptions.defaultFields);
+    final decoded = decodeArchiveRecords(exported);
+    expect(decoded.fields, contains(ArchiveExportField.exitTime));
+    expect(decoded.records.first.containsKey('exit_time'), isFalse);
+    expect(decoded.records.last, containsPair('exit_time', null));
+    final history = ArchiveHistoryResult(
+      card: original.card,
+      importedRecords: decoded.records,
+    );
+    expect(projectGalleryArchiveSpending(history).total, 300);
+  });
+
   test(
     'selected JSON contains only selected fields and no hidden card evidence',
     () {
@@ -192,7 +230,7 @@ void main() {
     'unknown TU side stays unsided and unknown currency never becomes CNY',
     () {
       final record = _record(ArchiveRecordKind.transaction, {
-        'time': 0,
+        'time': 1000,
         'amountFen': 100,
         'consume': true,
         'isEntry': false,
@@ -206,7 +244,7 @@ void main() {
       expect(row['station'], '记录站点');
       expect(row['entry_station'], isNull);
       expect(row['exit_station'], isNull);
-      expect(row['time'], '1970-01-01T00:00:00.000Z');
+      expect(row['time'], '1970-01-01T00:00:01.000Z');
       expect(row['time_basis'], 'stored_epoch_unverified');
       expect(row['amount'], isNull);
       expect(row['currency'], isNull);
@@ -365,26 +403,30 @@ void main() {
           ),
         ]),
       );
-      final raw = CardSessionSnapshot(
-        extensions: {
-          'cuProjection': captureCuProjection([view]),
-        },
-      ).encode();
-      final history = ArchiveHistoryResult(
-        card: _card,
-        batches: [
-          ArchiveBatchEvidence(
-            id: 'cu',
-            readAt: 1,
-            storedParseVersion: 1,
-            origin: 'capture',
-            timeSource: 'read_at',
-            decoded: CardSessionSnapshot.decodeResult(raw),
-            issues: const [],
-          ),
-        ],
-      );
-      final row = projectArchiveRecords([history]).single;
+      ArchiveHistoryResult historyWith(ArchiveContext context) =>
+          ArchiveHistoryResult(
+            card: _card,
+            batches: [
+              ArchiveBatchEvidence(
+                id: 'cu',
+                readAt: 1,
+                storedParseVersion: 1,
+                origin: 'capture',
+                timeSource: 'read_at',
+                decoded: CardSessionSnapshot.decodeResult(
+                  CardSessionSnapshot(
+                    context: context,
+                    extensions: {
+                      'cuProjection': captureCuProjection([view]),
+                    },
+                  ).encode(),
+                ),
+                issues: const [],
+              ),
+            ],
+          );
+      final row = projectArchiveRecords([historyWith(const ArchiveContext())])
+          .single;
       expect(row['source'], 'CU 0x06');
       expect(row['terminal'], '2000110A0100');
       expect(row['station'], '保存站名');
@@ -395,6 +437,31 @@ void main() {
       expect(row['amount'], isNull);
       expect(row['amount_raw'], '1');
       expect(row['currency'], isNull);
+      final fields = {ArchiveExportField.amount, ArchiveExportField.currency};
+      final known = projectArchiveRecords([
+        historyWith(
+          const ArchiveContext(currencyCode: 'CNY', minorUnitDigits: 2),
+        ),
+      ]);
+      expect(known.single['amount_unit'], '10^-2 CNY');
+      expect(known.single['amount_raw'], '1');
+      expect(
+        decodeArchiveRecords(encodeArchiveRecords(known, fields: fields))
+            .records,
+        [
+          {'amount': '-0.01', 'currency': 'CNY'},
+        ],
+      );
+      for (final context in [
+        const ArchiveContext(currencyCode: 'CNY'),
+        const ArchiveContext(currencyCode: 'CNY', minorUnitDigits: 0),
+        const ArchiveContext(currencyCode: 'HKD', minorUnitDigits: 2),
+      ]) {
+        final unknown = projectArchiveRecords([historyWith(context)]).single;
+        expect(unknown['amount'], isNull);
+        expect(unknown['currency'], isNull);
+        expect(unknown['amount_unit'], 'unknown');
+      }
     },
   );
 

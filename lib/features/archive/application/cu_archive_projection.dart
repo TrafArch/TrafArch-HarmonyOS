@@ -47,6 +47,24 @@ class CuArchiveProjection {
   final Map<CuTransactionView, List<ArchiveRecordSource>> sources;
   final List<String> issues;
 
+  /// A wallet amount is in fen only when every source confirms CNY cents.
+  Set<CuTransactionView> transactionsInCnyFen(
+    List<ArchiveBatchEvidence> batches,
+  ) {
+    final confirmed = {
+      for (final batch in batches)
+        if (batch.decoded.snapshot?.context case final context?
+            when context.currencyCode == 'CNY' && context.minorUnitDigits == 2)
+          batch.id,
+    };
+    return {
+      for (final entry in sources.entries)
+        if (entry.value.isNotEmpty &&
+            entry.value.every((source) => confirmed.contains(source.batchId)))
+          entry.key,
+    };
+  }
+
   /// Each retained capture must independently establish the CU issuing city.
   /// A TU issuing city from a dual-application card is a different namespace.
   bool isRemoteUse(
@@ -80,9 +98,9 @@ class CuArchiveProjection {
 }
 
 CuArchiveProjection projectCuArchive(ArchiveHistoryResult history) {
-  final records = <String, CuTransactionView>{};
-  final sources = <String, List<ArchiveRecordSource>>{};
-  final conflictingMetro = <String>{};
+  final records = <(String, int), CuTransactionView>{};
+  final sources = <(String, int), List<ArchiveRecordSource>>{};
+  final conflictingMetro = <(String, int)>{};
   final issues = <String>[];
   // Only identical frozen observations in the same context can share a row.
   // A changed match or unavailable reference package remains a separate view.
@@ -102,13 +120,24 @@ CuArchiveProjection projectCuArchive(ArchiveHistoryResult history) {
         ? const []
         : projection['transactions'] as List;
     final restored = <String, ({CuTransactionView view, Object? original})>{};
+    final seenSlots = <(int, int, String)>{};
     for (var index = 0; index < entries.length; index++) {
       final path = 'cuProjection.transactions[$index]';
       try {
-        restored[path] = (
-          view: _restoreView(entries[index]),
-          original: entries[index],
-        );
+        final view = _restoreView(entries[index]);
+        final record = view.record;
+        final slot = record.recordNumber;
+        // Duplicate copies of a numbered file record in this capture refer
+        // to one physical observation, including for metro and mirror pairing.
+        if (slot != null &&
+            !seenSlots.add((
+              record.sfi,
+              slot,
+              record.rawHex.replaceAll(' ', '').toUpperCase(),
+            ))) {
+          continue;
+        }
+        restored[path] = (view: view, original: entries[index]);
       } on FormatException {
         issues.add('${batch.id}/$path: CU 历史记录不完整，原始快照已保留');
       }
@@ -143,7 +172,7 @@ CuArchiveProjection projectCuArchive(ArchiveHistoryResult history) {
     final completeMetro = completeQingdaoMetroLinks(
       restored.values.map((entry) => entry.view),
     );
-    final chargeCounts = <(int, String), int>{};
+    final occurrences = <String, int>{};
     for (final entry in restored.entries) {
       final path = entry.key;
       final candidate = entry.value.view;
@@ -154,20 +183,12 @@ CuArchiveProjection projectCuArchive(ArchiveHistoryResult history) {
       final context = snapshot.context;
       final recharge = view.record is CjT331WalletRecharge;
       final raw = view.record.rawHex.replaceAll(' ', '').toUpperCase();
-      final key = jsonEncode(
-        _canonical({
+      final identity = jsonEncode(
+        canonicalArchiveJson({
           // A legacy debit label, a raw-only capture, and an updated read
           // represent the same credit if the whole wallet row matches.
           'fields': recharge
-              ? {
-                  'sfi': view.record.sfi,
-                  'rawHex': raw,
-                  'occurrence': chargeCounts.update(
-                    (view.record.sfi, raw),
-                    (n) => n + 1,
-                    ifAbsent: () => 1,
-                  ),
-                }
+              ? {'sfi': view.record.sfi, 'rawHex': raw}
               : {
                   ...fields,
                   'record': _map(fields['record'])..remove('recordNumber'),
@@ -185,6 +206,14 @@ CuArchiveProjection projectCuArchive(ArchiveHistoryResult history) {
           'cardCityCode': snapshot.cardCityCode,
         }),
       );
+      // Rereads may move a transaction to a different slot. Preserve how
+      // many identical observations coexist within each capture.
+      final ordinal = occurrences.update(
+        identity,
+        (n) => n + 1,
+        ifAbsent: () => 1,
+      );
+      final key = (identity, ordinal);
       final previous = records[key];
       if (previous == null) {
         records[key] = view;
@@ -420,15 +449,6 @@ String _string(Object? value) {
 }
 
 String? _optionalString(Object? value) => value == null ? null : _string(value);
-
-Object? _canonical(Object? value) {
-  if (value is Map<String, dynamic>) {
-    final keys = value.keys.toList()..sort();
-    return {for (final key in keys) key: _canonical(value[key])};
-  }
-  if (value is List) return value.map(_canonical).toList();
-  return value;
-}
 
 /// Saved decoding is displayed verbatim; raw bytes remain available separately.
 class _CapturedCuRecord implements CityUnionWalletTransaction {

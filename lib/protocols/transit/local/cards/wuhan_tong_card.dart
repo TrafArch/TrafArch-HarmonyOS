@@ -4,6 +4,7 @@ import '../apdu_exchange.dart';
 import '../card_aid.dart';
 import '../local_card_models.dart';
 import '../local_hex.dart';
+import '../../tunion/tunion_codec.dart';
 
 /// 老版武汉通（WHCTC，非接触 CPU 卡）。
 ///
@@ -21,6 +22,12 @@ class WuhanTongCard {
   static const int _maxLogs = 10;
   static const int _recordLength = 23;
   static const int cityCode = 5210;
+
+  /// WHCTC SFI 24 stores the on-card sequence in the first two bytes.
+  static int? transactionSequence(List<int>? body) =>
+      body != null && body.length == _recordLength
+      ? (body[0] << 8) | body[1]
+      : null;
 
   /// 探测并读取卡号 / 有效期 / 余额；应用选择失败返回 false（继续后续探测）。
   Future<bool> probe(CardInfo info, List<ApduRecord> records) async {
@@ -53,9 +60,9 @@ class WuhanTongCard {
     if (serial != null && serial.length >= 5) {
       info.cardNumber = LocalHex.bytesToHex(serial.sublist(0, 5));
     }
-    if (infoFile != null && infoFile.length >= 24) {
+    if (infoFile != null && infoFile.length >= 20) {
       info.expiryDate = _bcdDate(infoFile.sublist(16, 20));
-      info.startDate = _bcdDate(infoFile.sublist(20, 24));
+      info.startDate = startDateFromInfoFile(infoFile);
     }
 
     final balance = await _apdu(
@@ -76,6 +83,7 @@ class WuhanTongCard {
       '0x18#WHCTC',
       records: records,
     );
+    var nextRecord = 1;
     if (whole != null && whole.length >= _recordLength) {
       final count = (whole.length ~/ _recordLength).clamp(0, _maxLogs);
       for (var i = 0; i < count; i++) {
@@ -85,10 +93,11 @@ class WuhanTongCard {
           i + 1,
         );
       }
-      return;
+      if (whole.length % _recordLength == 0) return;
+      nextRecord = count + 1;
     }
 
-    for (var recNo = 1; recNo <= _maxLogs; recNo++) {
+    for (var recNo = nextRecord; recNo <= _maxLogs; recNo++) {
       final resp = await _apdu(
         [0x00, 0xB2, recNo, (_sfiLog << 3) | 0x04, 0x00],
         '0x18#WHCTC',
@@ -136,26 +145,32 @@ class WuhanTongCard {
   static int _signed32(int raw) =>
       (raw & 0x80000000) != 0 ? raw - 0x100000000 : raw;
 
+  /// Validity start in the Wuhan MF / SFI 5 file, including archived bytes.
+  static DateTime? startDateFromInfoFile(List<int>? file) =>
+      file != null && file.length >= 24 ? _bcdDate(file.sublist(20, 24)) : null;
+
   static DateTime? _bcdDate(List<int> bytes) {
-    if (bytes.length < 4) return null;
+    if (bytes.length != 4 || !bytes.every(TUnionCodec.isBcdByte)) return null;
     final year =
         LocalHex.bcdToInt(bytes[0]) * 100 + LocalHex.bcdToInt(bytes[1]);
     final month = LocalHex.bcdToInt(bytes[2]);
     final day = LocalHex.bcdToInt(bytes[3]);
-    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-    return DateTime(year, month, day);
+    final date = DateTime(year, month, day);
+    return year > 0 &&
+            date.year == year &&
+            date.month == month &&
+            date.day == day
+        ? date
+        : null;
   }
 
   static DateTime? _bcdDateTime(List<int> bytes) {
-    if (bytes.length < 6) return null;
-    final year =
-        LocalHex.bcdToInt(bytes[0]) * 100 + LocalHex.bcdToInt(bytes[1]);
-    final month = LocalHex.bcdToInt(bytes[2]);
-    final day = LocalHex.bcdToInt(bytes[3]);
+    if (bytes.length != 6 || !bytes.every(TUnionCodec.isBcdByte)) return null;
+    final date = _bcdDate(bytes.sublist(0, 4));
+    if (date == null) return null;
     final hour = LocalHex.bcdToInt(bytes[4]);
     final minute = LocalHex.bcdToInt(bytes[5]);
-    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
     if (hour > 23 || minute > 59) return null;
-    return DateTime(year, month, day, hour, minute);
+    return DateTime(date.year, date.month, date.day, hour, minute);
   }
 }

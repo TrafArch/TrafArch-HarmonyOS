@@ -5,7 +5,8 @@ import '../scan/domain/card_read_outcome.dart';
 /// Freeze fields already produced by the reader. No protocol replay on restart.
 Map<String, Object?> captureReadResult(CardReadOutcome result) =>
     switch (result) {
-      TransitReadOutcome(:final card) => {
+      TransitReadOutcome(:final card, :final felica) => {
+        if (felica != null) 'systemResults': captureFelicaSystems(felica),
         'parserId': card.parserId,
         'parserName': card.parserName,
         'selectedAidHex': card.selectedAidHex,
@@ -65,7 +66,9 @@ Map<String, Object?> captureReadResult(CardReadOutcome result) =>
             'cardNumber': local.info.cardNumber,
             'displayCardNumber': ?local.info.displayCardNumber,
             if (local.info.isCika) 'countWallet': true,
+            if (local.info.isMacauPass) 'macauVersion': 2,
             'remainingTrips': ?local.info.observedRemainingTrips,
+            'startDate': ?local.info.startDate?.toIso8601String(),
             'expiryDate': ?local.info.expiryDate?.toIso8601String(),
             'issuerCode': local.info.issuerCode,
             'issuerCode2': local.info.issuerCode2,

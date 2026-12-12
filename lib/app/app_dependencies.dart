@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/painting.dart';
@@ -6,16 +7,13 @@ import 'package:flutter/painting.dart';
 import 'app_info.dart';
 import '../features/updates/update_service.dart';
 import '../features/transit_analysis/tunion_analysis_models.dart';
-import '../features/transit_analysis/cu_transaction_analysis.dart';
+import '../features/transit_analysis/tft_terminal_analysis.dart';
 import '../features/transit_analysis/shanghai_balance_display.dart';
 import '../features/transit_analysis/balance_interpretation.dart';
 import '../protocols/transit/card_parser.dart';
 import '../features/reference_data/data/tunion_knowledge_base.dart';
-import '../features/reference_data/domain/city_union_knowledge_base.dart';
 import '../platform/storage/settings_store.dart';
 import '../platform/browser/feedback_browser.dart';
-import '../features/reference_data/domain/station_codes.dart';
-import '../features/reference_data/data/tunion_bus_location.dart';
 import '../protocols/felica/felica.dart';
 import '../platform/storage/app_logger.dart';
 import '../platform/storage/log_exporter.dart';
@@ -23,7 +21,6 @@ import '../platform/nfc/felica_channel.dart';
 import '../platform/nfc/nfc_models.dart';
 import '../platform/nfc/nfc_service.dart';
 import '../protocols/transit/city_union/city_union_models.dart';
-import '../protocols/transit/local/cards/shanghai_transit_union_models.dart';
 import '../protocols/transit/local/local_card_models.dart';
 import '../protocols/transit/multiapp/application_evidence.dart';
 import '../protocols/transit/qr/jt_t1179_qr_parser.dart';
@@ -54,11 +51,10 @@ import '../features/archive/domain/card_session_snapshot.dart';
 import '../features/scan/application/card_diagnostic_capture.dart';
 import '../platform/memory/memory_platform.dart';
 import '../features/trips/suica_trip_presenter.dart';
-import '../features/reference_data/data/suica_station_repository.dart';
-import '../features/octopus/octopus_balance_controller.dart';
-import '../platform/nfc/octopus_channel.dart';
-import '../protocols/octopus/octopus_balance_reader.dart';
 import '../protocols/octopus/octopus_balance.dart';
+
+export '../features/archive/application/archive_controller.dart'
+    show ArchiveSaveResult;
 
 /// Composition root and presentation facade. Controllers own mutable state and
 /// resources; this object wires their lifetimes and propagates UI notifications.
@@ -77,7 +73,6 @@ class AppDependencies extends OwnedNotifier {
     FeedbackBrowser? feedbackBrowser,
     ArchiveDocumentStore? archiveDocumentStore,
     MemoryPlatform? memoryPlatform,
-    OctopusBalanceController? octopusController,
   }) {
     updates =
         updateService ??
@@ -98,13 +93,6 @@ class AppDependencies extends OwnedNotifier {
       _logger,
       browser: feedbackBrowser ?? const MethodChannelFeedbackBrowser(),
     );
-    octopus =
-        octopusController ??
-        OctopusBalanceController(
-          channel: const MethodChannelOctopusNfcChannel(),
-          execute: const OctopusBalanceReader().execute,
-          diagnostics: _logger,
-        );
     references = ReferenceDataController(assets);
     qr = QrController(log: (_) {}, diagnostics: _logger);
     diagnostics = DiagnosticsController(_logger, exporter);
@@ -112,6 +100,7 @@ class AppDependencies extends OwnedNotifier {
     archiveTransfer = ArchiveTransferController(
       archive.repository,
       archiveDocumentStore ?? const MethodChannelArchiveDocumentStore(),
+      knowledge: () => references.knowledge,
     );
     scan = ScanController(
       channel: channel ?? const MethodChannelNfcChannel(),
@@ -121,18 +110,28 @@ class AppDependencies extends OwnedNotifier {
       diagnostics: _logger,
     );
     scan.onStarted = () {
-      _octopusView = null;
-      _octopusResult = null;
-      _octopusAttempted = false;
-      octopus.clearResult();
-      _discardRecoveryFile();
+      if (recoveryReady) _discardRecoveryFile();
       _view = null;
       _completedScanRequest = null;
-      _galleryCaptureId = null;
-      recoveredCapture = null;
+      _deferredCaptureId = null;
       _completedCapture = null;
-      recoveryNotice = null;
       archive.clearSession();
+    };
+    scan.onTagDiscovered = (tag) {
+      if (!recoveryReady) {
+        _tagDiscoveredDuringStartup = true;
+        _discardRecoveryFile();
+      }
+      recoveredCapture = null;
+      recoveryNotice = null;
+      if (!tag.isoDepConnected || _archiveIndexPreparation != null) return;
+      // Prepare an existing archive during radio I/O. Reading a card does
+      // not depend on this optimisation succeeding; the lookup can retry.
+      _archiveIndexPreparation = cardRepository
+          .prepareReadArchiveIndex()
+          .catchError((Object _) {
+            _archiveIndexPreparation = null;
+          });
     };
     scan.onCompleted = _complete;
     _children = [
@@ -143,7 +142,6 @@ class AppDependencies extends OwnedNotifier {
       archive,
       archiveTransfer,
       scan,
-      octopus,
     ];
     for (final child in _children) {
       child.addListener(notifyListeners);
@@ -164,23 +162,23 @@ class AppDependencies extends OwnedNotifier {
   late final ArchiveController archive;
   late final ArchiveTransferController archiveTransfer;
   late final ScanController scan;
-  late final OctopusBalanceController octopus;
   late final AppLogger _logger;
   late final AppDatabase _database;
   late final bool _ownsDatabase;
   late final List<OwnedNotifier> _children;
   ScanPresentation? _view;
   Future<void>? _initializing;
+  Future<void>? _archiveIndexPreparation;
   int _scanRequest = 0;
   int? _unifiedScanRequest;
   int? _completedScanRequest;
   bool _gallerySave = false;
   bool _qrAcquiring = false;
   int _qrAcquisitionRevision = 0;
-  String? _galleryCaptureId;
-  ScanPresentation? _octopusView;
-  OctopusBalanceResult? _octopusResult;
-  bool _octopusAttempted = false;
+  int _qrContentRevision = 0;
+  Future<bool> _qrCheckpointSaved = Future.value(true);
+  Future<bool> get qrCheckpointSaved => _qrCheckpointSaved;
+  String? _deferredCaptureId;
   Future<void>? _ordinaryStop;
   late final StreamSubscription<NfcAdapterState> _nfcAdapterSubscription;
   NfcAdapterState? _nfcAdapterState;
@@ -189,6 +187,9 @@ class AppDependencies extends OwnedNotifier {
   RecoveryCapture? recoveredCapture;
   String? recoveryNotice;
   bool recoveryReady = false;
+  // A request owns navigation immediately; only discovering a new tag supersedes the capture.
+  bool _startupNavigationClaimed = false;
+  bool _tagDiscoveredDuringStartup = false;
   bool _preparingRecovery = false;
   Future<bool>? _killPreparation;
   int recoveryTab = 0;
@@ -196,46 +197,88 @@ class AppDependencies extends OwnedNotifier {
   String? pendingRecoveryRoute;
   bool pendingRecoveryNavigation = false;
   final Map<String, List<String>> recoveryFilters = {};
-  bool savingRecoveredCapture = false;
+  Completer<void>? _recoveredSave;
+  bool get savingRecoveredCapture => _recoveredSave != null;
 
-  void _discardRecoveryFile() {
-    unawaited(_memory.clearRecovery().catchError((Object _) {}));
+  Future<void> _recoveryIo = Future.value();
+
+  // A QR-only update reads and rewrites the same file used by KILL and NFC.
+  // Serialize whole operations so a late write cannot resurrect cleared data.
+  Future<T> _withRecoveryStore<T>(Future<T> Function() operation) {
+    final result = _recoveryIo.then((_) => operation());
+    _recoveryIo = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
   }
 
-  Future<void> saveRecoveredCapture() async {
-    final capture = recoveredCapture;
-    if (savingRecoveredCapture ||
-        capture?.canSave != true ||
-        capture?.interrupted == true ||
-        capture?.pending == null ||
-        _preparingRecovery) {
-      return;
-    }
-    savingRecoveredCapture = true;
-    _discardRecoveryFile();
-    recoveredCapture = capture!.withoutPendingSave();
-    notifyListeners();
-    // Explicit user action uses the existing archive save path. Recovery itself
-    // never touches the archive or changes its automatic-save preference.
-    archive.pending = capture.pending;
-    final capturedVersion = capture.snapshotJson == null
-        ? null
-        : CardSessionSnapshot.decode(capture.snapshotJson!)?.parseVersion;
-    final ok = await archive.accept(
-      capture.pending!.pendingSaveId,
-      capturedParseVersion: capturedVersion,
+  void _discardRecoveryFile() {
+    unawaited(
+      _withRecoveryStore(_memory.clearRecovery).catchError((Object _) {}),
     );
-    if (!ok && recoveredCapture != null) recoveredCapture = capture;
-    archive.pending = null;
-    recoveryNotice = ok ? '这次读取已保存。' : '保存失败，请重试。';
-    savingRecoveredCapture = false;
-    notifyListeners();
+  }
+
+  Future<ArchiveSaveResult> saveRecoveredCapture({
+    ArchiveConflictPolicy? conflictPolicy,
+    String? initialCustomName,
+  }) async {
+    final capture = recoveredCapture;
+    final item = capture?.pending;
+    if (savingRecoveredCapture ||
+        capture == null ||
+        !capture.canSave ||
+        capture.interrupted ||
+        item == null ||
+        _preparingRecovery) {
+      return ArchiveSaveResult.stale;
+    }
+    final done = _recoveredSave = Completer<void>();
+    archive.pending = item;
+    try {
+      final result = await archive.savePending(
+        item.pendingSaveId,
+        capturedParseVersion: capture.snapshotJson == null
+            ? null
+            : CardSessionSnapshot.decode(capture.snapshotJson!)?.parseVersion,
+        conflictPolicy: conflictPolicy ?? settings.archiveConflictPolicy,
+        initialCustomName: initialCustomName,
+        onClaim: _discardRecoveryFile,
+      );
+      if (identical(capture, recoveredCapture)) {
+        if (result.succeeded) {
+          recoveredCapture = capture.withoutPendingSave(
+            result == ArchiveSaveResult.skipped
+                ? CaptureSaveDisposition.skipped
+                : CaptureSaveDisposition.saved,
+          );
+        }
+        recoveryNotice = switch (result) {
+          ArchiveSaveResult.created || ArchiveSaveResult.updated => '这次读取已保存。',
+          ArchiveSaveResult.skipped => '已跳过已存在的记录。',
+          ArchiveSaveResult.failed => '保存失败，请重试。',
+          _ => recoveryNotice,
+        };
+      }
+      return result;
+    } finally {
+      if (identical(archive.pending, item)) archive.pending = null;
+      _recoveredSave = null;
+      done.complete();
+      notifyListeners();
+    }
   }
 
   void declineRecoveredCapture() {
-    if (savingRecoveredCapture || _preparingRecovery) return;
+    if (savingRecoveredCapture ||
+        _preparingRecovery ||
+        recoveredCapture?.canSave != true) {
+      return;
+    }
     _discardRecoveryFile();
-    recoveredCapture = recoveredCapture?.withoutPendingSave();
+    recoveredCapture = recoveredCapture?.withoutPendingSave(
+      CaptureSaveDisposition.discarded,
+    );
     archive.clearSession();
     notifyListeners();
   }
@@ -251,35 +294,54 @@ class AppDependencies extends OwnedNotifier {
     notifyListeners();
   }();
 
+  /// A route the user has chosen takes precedence over a pending startup route.
+  void claimStartupNavigation() {
+    if (recoveryReady) return;
+    _startupNavigationClaimed = true;
+    if (!pendingRecoveryNavigation) return;
+    pendingRecoveryNavigation = false;
+    pendingRecoveryRoute = null;
+    recoveryRoute = null;
+    recoveryTab = 0;
+    recoveryFilters.clear();
+  }
+
   Future<void> _restoreRecovery() async {
     try {
-      final text = await _memory.readRecovery();
+      final text = await _withRecoveryStore(() async {
+        final saved = await _memory.readRecovery();
+        if (saved != null && !disposed) await _memory.clearRecovery();
+        return saved;
+      });
       if (text == null || disposed) return;
       final state = RecoveryState.decode(text);
-      // Consume before exposing pending confirmation: an old file cannot
-      // resurrect a capture after the user later saves or dismisses it.
-      await _memory.clearRecovery();
-      if (disposed) return;
+      if (state.qrBytes case final bytes? when _qrContentRevision == 0) {
+        qr.restoreQrBytes(bytes, state.qrCapturedAt);
+      }
+      if (_tagDiscoveredDuringStartup) return;
       recoveredCapture = state.capture;
-      recoveryTab = state.tab;
-      recoveryRoute = state.route;
-      pendingRecoveryRoute = state.route;
-      pendingRecoveryNavigation = true;
-      recoveryFilters.addAll(state.filters);
-      if (state.qrBytes case final bytes?) {
-        qr.parseQrBytes(bytes, recordDiagnostics: false);
+      if (!_startupNavigationClaimed) {
+        recoveryTab = state.tab;
+        recoveryRoute = state.route;
+        pendingRecoveryRoute = state.route;
+        pendingRecoveryNavigation = true;
+        recoveryFilters.addAll(state.filters);
       }
       scan.autoScanConsumed = true;
       recoveryNotice = state.capture?.interrupted == true
           ? '上次读取已中断，请重新贴卡读取。已获取的原始证据已保留。'
+          : _startupNavigationClaimed
+          ? null
           : '已恢复上次页面与读取结果。';
     } on MissingPluginException {
       // Non-Android hosts and unit tests have no native recovery store.
     } catch (_) {
       try {
-        await _memory.clearRecovery();
+        await _withRecoveryStore(_memory.clearRecovery);
       } catch (_) {}
-      if (!disposed) recoveryNotice = '上次现场无法恢复或已过期，请重新读取。';
+      if (!disposed && !_tagDiscoveredDuringStartup) {
+        recoveryNotice = '上次现场无法恢复或已过期，请重新读取。';
+      }
     }
   }
 
@@ -307,9 +369,27 @@ class AppDependencies extends OwnedNotifier {
     if (!recoveryReady) return false;
     _preparingRecovery = true;
     _qrAcquisitionRevision++;
+    const budget = Duration(milliseconds: 1800);
+    final elapsed = Stopwatch()..start();
+    final logIssueBeforeRecovery = _logger.issueRevision;
     try {
+      // The save may clear the old checkpoint when it claims the pending read.
+      // Only encode the retry flag once the transaction has settled.
+      if (_recoveredSave case final save?) {
+        await save.future.timeout(budget);
+      }
       final interrupted =
           scan.scanning || (_gallerySave && !hasCompletedRead && scanning);
+      // Only a completed capture can regain a save action. An active radio
+      // session must stop immediately even while an older archive write settles.
+      final captureId = _completedCapture?.pendingSaveId;
+      if (!interrupted &&
+          captureId != null &&
+          archive.savingCapture(captureId)) {
+        await archive
+            .finishWrites(captureId: captureId)
+            .timeout(budget - elapsed.elapsed);
+      }
       final capture =
           recoveredCapture ??
           (scan.tag != null || scan.outcome != null || interrupted
@@ -323,6 +403,12 @@ class AppDependencies extends OwnedNotifier {
                       'balanceText': octopusBalance
                     else if (_view?.balanceInterpretation case final balance?)
                       'balanceText': balance.accountBalanceText,
+                    if (isOctopusCard)
+                      if (currentOctopusResult
+                              ?.purseValue
+                              .includingReserveMinor
+                          case final int inclusive)
+                        'octopusInclusiveBalanceMinor': inclusive,
                     if (scan.outcome case final result?) ...{
                       ...captureCardInfo(
                         result,
@@ -346,12 +432,15 @@ class AppDependencies extends OwnedNotifier {
                   snapshotJson: _completedCapture?.sessionDataJson,
                   pending: archive.pending ?? _completedCapture,
                   canSave: !interrupted && archive.pending != null,
+                  saveDisposition: archive.pending == null && !interrupted
+                      ? archive.saveDisposition
+                      : null,
                   interrupted: interrupted,
                 )
               : null);
       // Synchronous invalidation prevents any late result from publishing or
       // issuing another APDU. Do not await the native ten-second close barrier.
-      if (interrupted || octopus.busy || _unifiedScanRequest != null) {
+      if (interrupted || _unifiedScanRequest != null) {
         unawaited(stop());
       }
       final state = RecoveryState(
@@ -360,15 +449,16 @@ class AppDependencies extends OwnedNotifier {
         route: recoveryRoute,
         capture: capture,
         qrBytes: qr.qrRaw,
+        qrCapturedAt: qr.capturedAt,
         filters: Map.of(recoveryFilters),
       );
       await Future.wait([
-        _memory.writeRecovery(state.encode()),
+        _withRecoveryStore(() => _memory.writeRecovery(state.encode())),
         flushDiagnostics(),
         archive.finishWrites(),
         archiveTransfer.finishWrites(),
-      ]).timeout(const Duration(milliseconds: 1800));
-      return _logger.storageIssue == null;
+      ]).timeout(budget - elapsed.elapsed);
+      return _logger.issueRevision == logIssueBeforeRecovery;
     } catch (_) {
       return false;
     } finally {
@@ -386,13 +476,17 @@ class AppDependencies extends OwnedNotifier {
     // SELECT/READ APDUs or requires an active card to remain in the field.
     await Future.wait([references.initialize(), settings.initialize()]);
     if (!isCurrent()) return;
+    if (result case TransitReadOutcome(:final applications)) {
+      identifyTftTerminals(applications, references.knowledge?.tuLookup);
+    }
     final view = ScanPresentation(
       result,
       references.knowledge ?? KnowledgeBase.empty(),
       tag: scan.tag,
     );
     _view = view;
-    if (_gallerySave) _galleryCaptureId = id;
+    final deferSave = _gallerySave;
+    if (deferSave) _deferredCaptureId = id;
     for (final trip in view.suicaTrips) {
       scan.addStructuredDiagnostic(id, 'parser_record', {
         'parserId': 'felica.suica',
@@ -406,7 +500,7 @@ class AppDependencies extends OwnedNotifier {
       readAt,
       scan.frames,
       metadataIssues: scan.tag?.metadataIssues ?? const [],
-      prepareSave: !_gallerySave,
+      prepareSave: !deferSave,
     );
     _completedCapture = archive.pending;
     final capturedCard = view.parsedCard;
@@ -460,7 +554,7 @@ class AppDependencies extends OwnedNotifier {
       );
     }
     notifyListeners();
-    if (!_gallerySave && settings.autoSaveEnabled && isCurrent()) {
+    if (!deferSave && settings.autoSaveEnabled && isCurrent()) {
       await archive.autoSave(policy: settings.archiveConflictPolicy);
     }
   }
@@ -496,9 +590,7 @@ class AppDependencies extends OwnedNotifier {
     _nfcAdapterState = state;
     if (state == NfcAdapterState.enabled) {
       scan.adapterEnabled();
-      octopus.adapterEnabled();
     } else if (scan.scanning ||
-        octopus.busy ||
         (_unifiedScanRequest != null &&
             _unifiedScanRequest != _completedScanRequest)) {
       // Invalidate the attempt now; a quick retry still joins its physical close.
@@ -508,10 +600,8 @@ class AppDependencies extends OwnedNotifier {
     notifyListeners();
   }
 
-  bool get nfcReleaseFailed =>
-      scan.releaseError != null || octopus.releaseError != null;
-  bool get scanning =>
-      _unifiedScanRequest != null || scan.scanning || octopus.busy;
+  bool get nfcReleaseFailed => scan.releaseError != null;
+  bool get scanning => _unifiedScanRequest != null || scan.scanning;
   bool get isOctopusCard =>
       (parsedCard != null &&
           BalanceInterpretation.fromParsedCard(parsedCard!).isOctopusTunion) ||
@@ -522,35 +612,16 @@ class AppDependencies extends OwnedNotifier {
         final f? => f.systemCodes.contains(0x8008),
         null => false,
       };
-  OctopusBalanceResult? get currentOctopusResult {
-    if (!isOctopusCard) return null;
-    if (_view != null &&
-        identical(_octopusView, _view) &&
-        identical(_octopusResult, octopus.result) &&
-        _octopusResult != null) {
-      return _octopusResult;
-    }
-    final system = felicaResult?.systemResults[0x8008];
-    if (system == null) return null;
-    final idm = system.idm?.replaceAll(' ', '').toUpperCase();
-    final wallet = system.wallets
-        .where(
-          (w) => w.kind == FelicaWalletKind.octopusHkd && w.balanceVerified,
-        )
-        .firstOrNull;
-    return wallet == null || !_validIdm(idm)
-        ? null
-        : OctopusBalanceResult(
-            idmHex: idm!,
-            balanceMinor: wallet.balanceMinorUnits!,
-            readAt: system.scannedAt,
-          );
-  }
+  OctopusBalanceResult? get currentOctopusResult => _view?.octopusBalance;
 
   String? get octopusBalanceText {
     if (!isOctopusCard) return null;
-    final hkd = currentOctopusResult?.balanceMinor;
-    final primary = hkd == null ? '港币余额未读取' : _formatHkdMinor(hkd);
+    final result = currentOctopusResult;
+    final primary = switch (result?.balanceMinor) {
+      final hkd? => _formatHkdMinor(hkd),
+      null when result != null => '港币净余额未知（卡类未确认）',
+      _ => '港币余额未读取',
+    };
     final card = parsedCard;
     final tu =
         card != null &&
@@ -562,51 +633,24 @@ class AppDependencies extends OwnedNotifier {
         : '$primary (￥${(tu / 100).toStringAsFixed(2)})';
   }
 
-  String? get octopusReadFailure =>
-      isOctopusCard && _octopusAttempted && identical(_octopusView, _view)
-      ? octopus.releaseError ?? octopus.error
-      : null;
-
-  String? get octopusReadNotice {
-    if (!isOctopusCard) return null;
-    if (scan.releaseError != null) return '原读卡连接尚未确认关闭，请停止后重试。';
-    if (octopus.progressMessage case final progress?) return progress;
-    if (octopusReadFailure case final failure?) return failure;
-    return currentOctopusResult == null ? '再次读取可读取八达通港币余额。' : null;
-  }
-
-  bool get parsing => scan.parsing;
   int? get readProgress => scan.progress;
-  bool get autoScanConsumed => scan.autoScanConsumed;
   String? get error => scan.error ?? scan.releaseError;
   ParsedCard? get parsedCard => _view?.parsedCard;
   CardProviderInfo? get cardProviders => _view?.cardProviders;
   List<ApplicationEvidence> get applications => _view?.applications ?? const [];
-  ShanghaiTransitUnionResult? get shanghaiTransitUnion =>
-      _view?.shanghaiTransitUnion;
   ReadResult? get localReadResult => _view?.localReadResult;
   FelicaScanResult? get felicaResult => _view?.felicaResult;
   List<SuicaTripPresentation> get suicaTrips => _view?.suicaTrips ?? const [];
-  SuicaStationRepository? get suicaStations =>
-      _view?.knowledge.suicaStations ?? references.knowledge?.suicaStations;
   TUnionCardInfo? get cardInfo => _view?.cardInfo;
   List<TUnionTransaction> get transactions => _view?.transactions ?? const [];
   List<TUnionProcessRecord> get transitProcessRecords =>
       _view?.transitProcessRecords ?? const [];
-  List<TUnionTripRecord> get cycleProcessTrips =>
-      _view?.cycleProcessTrips ?? const [];
   TransitRecord? get railTransitRecord => _view?.railTransitRecord;
   BusTransitRecord? get busTransitRecord => _view?.busTransitRecord;
-  bool get tunionDetected => _view?.tunionDetected ?? false;
   bool get cityUnionDetected => _view?.cityUnionDetected ?? false;
-  bool get dualApplicationDetected => _view?.dualApplicationDetected ?? false;
-  int? get cityUnionBalanceFen => _view?.cityUnionBalanceFen;
   List<CityUnionFileView> get cityUnionFiles =>
       _view?.cityUnionFiles ?? const [];
-  List<CuTransactionView> get cityUnionTransactions =>
-      _view?.cityUnionTransactions ?? const [];
-  CjT331PublicInfo? get cityUnionPublicInfo => _view?.cityUnionPublicInfo;
-  CityUnionCardInfo? get cityUnionCard => _view?.cityUnionCard;
+  Currency get accountCurrency => _view?.accountCurrency ?? Currency.cny;
   Currency get cardCurrency => _view?.cardCurrency ?? Currency.cny;
   ShanghaiBalanceDisplay get balanceDisplay => ShanghaiBalanceDisplay.forCard(
     includeShanghaiOverdraft: includeShanghaiOverdraft,
@@ -619,14 +663,9 @@ class AppDependencies extends OwnedNotifier {
   bool isRemoteUse(String? code) => _view?.isRemoteUse(code) ?? false;
   CardAnalysisResult? get analysis => _view?.analysis;
   KnowledgeBase? get knowledgeBase => references.knowledge;
-  bool get knowledgeReady => knowledgeBase != null;
-  bool get ready => knowledgeReady;
-  String get knowledgeSummary => knowledgeBase == null
-      ? (references.error ?? '加载中')
-      : 'TU ${knowledgeBase!.tuStations?.stationCount ?? 0} 条 / CU ${knowledgeBase!.cuRepository?.totalEntryCount ?? 0} 条；'
-            '${knowledgeBase!.loadIssues.isEmpty ? '本地数据已加载' : '部分数据不可用'}';
   bool get loggingEnabled => settings.loggingEnabled;
   bool get includeShanghaiOverdraft => settings.includeShanghaiOverdraft;
+  bool get includeOctopusOverdraft => settings.includeOctopusOverdraft;
   bool get exportingLog => diagnostics.exportingLog;
   String? get logExportMessage => diagnostics.logExportMessage;
   bool get logExportFailed => diagnostics.logExportFailed;
@@ -635,11 +674,6 @@ class AppDependencies extends OwnedNotifier {
       settings.archiveConflictPolicy;
   bool get monetEnabled => settings.monetEnabled;
   bool get hapticEnabled => settings.hapticEnabled;
-  bool get openingFeedbackSurvey => settings.openingFeedbackSurvey;
-  String? get feedbackBrowserError => settings.feedbackBrowserError;
-  String? get feedbackBrowserNotice => settings.feedbackBrowserNotice;
-  void clearFeedbackBrowserNotice() => settings.clearFeedbackBrowserNotice();
-  String? get autoSaveNotice => archive.autoSaveNotice;
   List<String> get apduLog => scan.trace;
   JtT1179QrData? get qrData => qr.qrData;
   List<int>? get qrRaw => qr.qrRaw;
@@ -653,12 +687,16 @@ class AppDependencies extends OwnedNotifier {
     if (disposed || _qrAcquiring || _preparingRecovery) return false;
     _qrAcquiring = true;
     final revision = ++_qrAcquisitionRevision;
+    final contentBeforeAcquisition = _qrContentRevision;
     bool isCurrent() => !disposed && revision == _qrAcquisitionRevision;
     notifyListeners();
     try {
       await stop();
       if (!isCurrent() || nfcReleaseFailed) return false;
       await acquire(isCurrent);
+      if (isCurrent() && contentBeforeAcquisition != _qrContentRevision) {
+        await _qrCheckpointSaved;
+      }
       return true;
     } finally {
       _qrAcquiring = false;
@@ -668,38 +706,8 @@ class AppDependencies extends OwnedNotifier {
 
   String? cityNameOf(String? code) => references.cityNameOf(code);
   String? cuCityNameOf(String? code) => references.cuCityNameOf(code);
-  CardPrefixInfo? cardPrefixOf(String? cardNumber) =>
-      references.cardPrefixOf(cardNumber);
   CardPrefixInfo? cardPrefixByIssuerId(String? issuerId) =>
       references.cardPrefixByIssuerId(issuerId);
-  String? cardKindName(String? hex) => references.cardKindName(hex);
-  StationMatch resolveStationMatch(
-    String? cityCode,
-    String? rawCode, {
-    int? lineValue,
-  }) => references.resolveStationMatch(cityCode, rawCode, lineValue: lineValue);
-  StationMatch resolveCycleStationMatch(
-    String? cityCode,
-    String? field, {
-    String? terminalId,
-    DateTime? time,
-    int? appType,
-  }) => references.resolveCycleStationMatch(
-    cityCode,
-    field,
-    terminalId: terminalId,
-    time: time,
-    appType: appType,
-  );
-  TunionBusLocation resolveBusLocation(
-    String? cityCode,
-    String? field, {
-    TunionBusDecodeContext context = const TunionBusDecodeContext(),
-  }) => references.resolveBusLocation(cityCode, field, context: context);
-  String? resolveStationName(String? cityCode, String? rawCode) =>
-      references.resolveStationName(cityCode, rawCode);
-  String? resolveLineName(String? cityCode, String? rawLineCode) =>
-      references.resolveLineName(cityCode, rawLineCode);
   String? resolveCuStationName(
     String? terminalNumber, {
     String? cityCode,
@@ -713,11 +721,62 @@ class AppDependencies extends OwnedNotifier {
     transactionTime: transactionTime,
     busLookupEnabled: busLookupEnabled,
   );
-  bool parseQrBytes(List<int> bytes) => qr.parseQrBytes(bytes);
-  bool parseQrText(String input) => qr.parseQrText(input);
-  static List<int>? decodeQrText(String input) =>
-      QrController.decodeQrText(input);
-  void clearQr() => qr.clearQr();
+  bool _parseQr(bool Function() parse) {
+    _qrContentRevision++;
+    final parsed = parse();
+    // Cold-start restore consumes the existing checkpoint and already gives
+    // the newly acquired payload precedence, even if parsing failed.
+    if (recoveryReady) {
+      _qrCheckpointSaved = _replaceCheckpointQr(qr.qrRaw, qr.capturedAt);
+    }
+    return parsed;
+  }
+
+  bool parseQrBytes(List<int> bytes) => _parseQr(() => qr.parseQrBytes(bytes));
+  bool parseQrText(String input) => _parseQr(() => qr.parseQrText(input));
+
+  Future<bool> _replaceCheckpointQr(
+    List<int>? bytes,
+    DateTime? capturedAt,
+  ) async {
+    try {
+      await _withRecoveryStore(() async {
+        final text = await _memory.readRecovery();
+        if (text == null) return;
+        final checkpoint = jsonDecode(text) as Map<String, dynamic>;
+        if (bytes == null && checkpoint['qrBytes'] == null) return;
+        checkpoint['qrBytes'] = bytes;
+        if (bytes == null || capturedAt == null) {
+          checkpoint.remove('qrCapturedAt');
+        } else {
+          checkpoint['qrCapturedAt'] = capturedAt.toUtc().toIso8601String();
+        }
+        await _memory.writeRecovery(jsonEncode(checkpoint));
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> clearQr() async {
+    final previous = qr.qrRaw;
+    final capturedAt = qr.capturedAt;
+    _qrAcquisitionRevision++;
+    final revision = ++_qrContentRevision;
+    qr.clearQr();
+    final write = _qrCheckpointSaved = _replaceCheckpointQr(null, null);
+    final saved = await write;
+    if (!saved &&
+        !disposed &&
+        revision == _qrContentRevision &&
+        previous != null &&
+        qr.qrRaw == null) {
+      qr.restoreQrBytes(previous, capturedAt);
+    }
+    return saved;
+  }
+
   Future<void> setLoggingEnabled(bool enabled) {
     final write = settings.setLoggingEnabled(enabled);
     if (enabled) scan.refreshWaitingDiagnostics();
@@ -734,17 +793,14 @@ class AppDependencies extends OwnedNotifier {
       settings.setHapticEnabled(enabled);
   Future<void> setIncludeShanghaiOverdraft(bool enabled) =>
       settings.setIncludeShanghaiOverdraft(enabled);
+  Future<void> setIncludeOctopusOverdraft(bool enabled) =>
+      settings.setIncludeOctopusOverdraft(enabled);
   Future<bool> openFeedbackEmail(String address) =>
       settings.openFeedbackEmail(address);
-  Future<bool> openFeedbackQqGroup(String groupNumber, Uri joinUrl) =>
-      settings.openFeedbackQqGroup(groupNumber, joinUrl);
   Future<void> openWebLink(Uri url) => settings.openWebLink(url);
-  Future<void> openFeedbackSurvey(Uri url) => settings.openFeedbackSurvey(url);
   Future<void> exportLog({Set<String>? sessionIds}) =>
       diagnostics.exportLog(sessionIds: sessionIds);
-  Future<String> exportCards() => archive.exportCards();
   Future<void> scanOnce() => _scanOnce();
-
   Future<void> scanOnceForGallery() => _scanOnce(gallerySave: true);
 
   Future<void> _scanOnce({bool gallerySave = false}) async {
@@ -753,11 +809,11 @@ class AppDependencies extends OwnedNotifier {
     if (disposed || _preparingRecovery || savingRecoveredCapture) {
       return;
     }
+    claimStartupNavigation();
     final supersedesRead = _unifiedScanRequest != null || scan.scanning;
     _unifiedScanRequest = request;
     notifyListeners();
     try {
-      if (octopus.busy || octopus.releaseError != null) await octopus.cancel();
       if (supersedesRead || scan.releaseError != null) {
         await _stopOrdinaryScan();
       }
@@ -776,19 +832,14 @@ class AppDependencies extends OwnedNotifier {
       }
       final view = _view;
       if (view == null) return;
-      if (isOctopusCard &&
-          view.felicaResult?.systemResults.isNotEmpty != true &&
-          scan.phase == ScanPhase.complete) {
-        await _queryCurrentOctopus(request, view);
-      }
       if (!disposed &&
           request == _scanRequest &&
           !nfcReleaseFailed &&
           scan.phase == ScanPhase.complete &&
           identical(_view, view)) {
         _completedScanRequest = request;
-        if (_galleryCaptureId case final id? when gallerySave) {
-          await _stageGalleryCapture(view, id, request);
+        if (_deferredCaptureId case final id?) {
+          await _stageCapture(view, id, request);
         }
       }
     } finally {
@@ -799,7 +850,7 @@ class AppDependencies extends OwnedNotifier {
     }
   }
 
-  Future<void> _stageGalleryCapture(
+  Future<void> _stageCapture(
     ScanPresentation view,
     String id,
     int request,
@@ -813,107 +864,16 @@ class AppDependencies extends OwnedNotifier {
       metadataIssues: scan.tag!.metadataIssues,
     );
     _completedCapture = archive.pending;
-    final pending = archive.pending;
-    if (currentOctopusResult case final result? when pending != null) {
-      await archive.attachVerifiedAccountBalance(
-        fingerprint: pending.fingerprint,
-        readAt: readAt,
-        balanceMinor: result.balanceMinor,
-        evidenceSource:
-            'octopus.nfc-f:${result.idmHex}:${result.readAt.toUtc().toIso8601String()}',
-        persistSaved: false,
-      );
-      if (!disposed && id == _galleryCaptureId) {
-        _completedCapture = archive.pending;
-      }
-    }
     if (!disposed && request == _scanRequest && settings.autoSaveEnabled) {
       await archive.autoSave(policy: settings.archiveConflictPolicy);
     }
-  }
-
-  Future<void> readOctopus() async {
-    if (_qrAcquiring ||
-        nfcUnavailableMessage != null ||
-        disposed ||
-        _preparingRecovery ||
-        savingRecoveredCapture ||
-        scanning ||
-        !isOctopusCard) {
-      return;
-    }
-    final view = _view;
-    if (view == null) return;
-    final request = ++_scanRequest;
-    // Do not auto-start the normal discovery when returning to the home tab
-    // after an explicit balance reading. It would discard that reading.
-    scan.autoScanConsumed = true;
-    await _stopOrdinaryScan();
-    if (disposed || request != _scanRequest) return;
-    if (scan.releaseError != null) {
-      notifyListeners();
-      return;
-    }
-    await _queryCurrentOctopus(request, view);
-  }
-
-  Future<void> _queryCurrentOctopus(int request, ScanPresentation view) async {
-    if (disposed ||
-        request != _scanRequest ||
-        nfcUnavailableMessage != null ||
-        !identical(_view, view)) {
-      return;
-    }
-    _octopusView = view;
-    _octopusAttempted = true;
-    _octopusResult = null;
-    // A successful ordinary FeliCa read already carries this card's IDm. Use it
-    // even when optional tag metadata omitted the NFC-F system code, but only
-    // when that read actually found the Octopus system. A missing IDm still
-    // relies on the documented continuous-tap context.
-    final felica = view.felicaResult;
-    final observed = felica?.systemResults.isNotEmpty == true
-        ? felica!.systemResults[0x8008]
-        : felica;
-    final felicaIdm = observed != null && observed.systemCodes.contains(0x8008)
-        ? observed.idm?.replaceAll(' ', '').toUpperCase()
-        : null;
-    if (felica?.systemResults.isNotEmpty == true && !_validIdm(felicaIdm)) {
-      return;
-    }
-    final expectedIdm = _validIdm(felicaIdm) ? felicaIdm : null;
-    final cancellationRevision = octopus.cancellationRevision;
-    await octopus.read(expectedCardIdm: expectedIdm);
-    if (disposed ||
-        request != _scanRequest ||
-        !identical(_view, view) ||
-        octopus.cancellationRevision != cancellationRevision) {
-      return;
-    }
-    if (octopus.lastAttemptSucceeded) {
-      final result = _octopusResult = octopus.result;
-      final capture = _completedCapture;
-      if (!_gallerySave && result != null && capture != null) {
-        await archive.attachVerifiedAccountBalance(
-          fingerprint: capture.fingerprint,
-          readAt: capture.readAt ?? DateTime.now(),
-          balanceMinor: result.balanceMinor,
-          evidenceSource:
-              'octopus.nfc-f:${result.idmHex}:'
-              '${result.readAt.toUtc().toIso8601String()}',
-        );
-        // Recovery and a still-pending save must carry the HKD evidence too.
-        if (archive.pending case final pending?) _completedCapture = pending;
-      }
-    }
-    notifyListeners();
   }
 
   Future<void> flushDiagnostics() => _logger.flush();
   Future<void> stop() async {
     _scanRequest++;
     _unifiedScanRequest = null;
-    await Future.wait([_stopOrdinaryScan(), octopus.cancel()]);
+    await _stopOrdinaryScan();
   }
 
   Future<void> _stopOrdinaryScan() {
@@ -930,27 +890,32 @@ class AppDependencies extends OwnedNotifier {
   Future<bool> acceptPendingSave(
     String id, {
     ArchiveConflictPolicy? conflictPolicy,
+  }) async =>
+      (await savePendingCard(id, conflictPolicy: conflictPolicy)).succeeded;
+
+  Future<ArchiveSaveResult> savePendingCard(
+    String id, {
+    ArchiveConflictPolicy? conflictPolicy,
+    String? initialCustomName,
   }) {
-    _discardRecoveryFile();
+    if (_preparingRecovery) return Future.value(ArchiveSaveResult.stale);
     final policy = conflictPolicy ?? settings.archiveConflictPolicy;
-    return archive.accept(id, conflictPolicy: policy);
+    return archive.savePending(
+      id,
+      conflictPolicy: policy,
+      initialCustomName: initialCustomName,
+      onClaim: _discardRecoveryFile,
+    );
   }
 
   Future<bool> archiveCardExists(String fingerprint) =>
       archive.cardExists(fingerprint);
 
-  void declinePendingSave(String id) {
-    _discardRecoveryFile();
-    archive.decline(id);
-  }
-
-  void clearAutoSaveNotice() => archive.clearNotice();
-
   Future<void> _closeStorage() async {
     await scan.finishPending();
-    await octopus.finishPending();
     await archive.finishWrites();
     await archiveTransfer.finishWrites();
+    await _archiveIndexPreparation;
     if (_ownsDatabase) await _database.close();
     await _logger.close();
   }
@@ -963,7 +928,6 @@ class AppDependencies extends OwnedNotifier {
       child.removeListener(notifyListeners);
     }
     scan.dispose();
-    octopus.dispose();
     archive.dispose();
     archiveTransfer.dispose();
     references.dispose();
@@ -980,8 +944,3 @@ String _formatHkdMinor(int minor) {
   final cents = minor.abs();
   return 'HK\$$sign${cents ~/ 100}.${(cents % 100).toString().padLeft(2, '0')}';
 }
-
-bool _validIdm(String? idm) =>
-    idm != null &&
-    RegExp(r'^[0-9A-F]{16}$').hasMatch(idm) &&
-    idm != '0000000000000000';

@@ -43,19 +43,32 @@ be reused; a duplicate ID during a controller lifetime is rejected without repla
 the current session. If omitted, native generates a UUID and returns it in the scan
 response. The caller cannot target that generated ID before receiving the response.
 
+The ordinary, dedicated NFC-F and native default generators use UUIDv8 strings:
+a random scope and a 48-bit attempt counter. Both Dart entry points share one
+generator per isolate. Native compresses sequential accepted IDs into ranges,
+retaining full retirement work only while close is pending or failed. Legacy
+caller-chosen nonblank IDs remain exact. Excess legacy IDs and unusually sparse
+sequences use a controller-private, delete-on-close temporary index.
+
 Legacy calls resolve the active session at **method acceptance**, then capture that
 session and connection for queued work. Native never re-reads a global connection
 when that work executes. A legacy `stopScan()` still means "stop whichever session is
 active when the request arrives"; native cannot infer which old Dart attempt sent it.
 The parent must use IDs for all new transports and cleanup paths.
 
-### Dedicated NFC-F entry point
+### Application probe discovery
+
+The ordinary scan polls NFC-A, NFC-B, NFC-F and NFC-V together from the start. It starts a fresh discovery cycle so that a card already held against the phone during foreground idle polling can be delivered to the active scan. Active discovery allows Android's normal tag feedback. The first connected interface determines where the application probes start. An ISO-DEP card is read on its live connection before the optional NFC-F probe. When NFC-F is available first, the Octopus application can read its purse before the transit applications.
+
+The companion channel **`transit_card_analyzer/nfc_probe`** accepts **`scanOnce`** with an explicit fresh **`sessionId`** and **`radio`** of **`nfcF`** or **`isoDep`**. It returns ordinary tag metadata on acquisition, or null when the bounded discovery window expires. The radio-specific discovery shares the native controller, retirement barrier and session history with normal discovery. Dart keeps a separate logical attempt ID across physical sessions. Each physical close and subsequent exchange targets its own ID. Cross-radio association uses matching product evidence and rechecks the UID on the *starting* radio. A Type A UID cannot be compared directly with an NFC-F IDm.
+
+### Legacy dedicated NFC-F entry point
 
 Channel **`transit_card_analyzer/octopus_nfc`** accepts `scanOnce`,
 `transceiveFelica`, and `stopScan` with the session-aware arguments and success
 results above. Each call requires an explicit nonblank `sessionId`. `scanOnce`
 captures NFC-F reader mode and `FLAG_READER_SKIP_NDEF_CHECK` for that session.
-The dedicated reader supplies `EXTRA_READER_PRESENCE_CHECK_DELAY = 500` ms,
+The compatibility channel supplies `EXTRA_READER_PRESENCE_CHECK_DELAY = 500` ms,
 retained for the local Octopus balance reader. The Dart balance flow does not
 run network waits or periodic keep-alive exchanges. Other readers keep their
 existing options. Pause and resume retain these settings. The FeliCa exchange uses `frame` and
@@ -65,17 +78,14 @@ platform errors and treats a missing or empty exchange response as a failure.
 Both channels share the controller, ID history, active session, command queue,
 and retirement barrier. A scan on either channel retires the previous active
 session. An ID-scoped stop joins retirement for that ID, even after a later
-scan has been accepted. The Octopus coordinator owns card identity, command
-authorization, and cleanup. The controller skips raw frame logging for its
+scan has been accepted. The application probe coordinator checks card association. The scan controller owns session release. The controller skips raw frame logging for its
 NFC-F-only sessions.
 
-`NfcDiscoveryLifecycle` starts dedicated NFC-F discovery with a guarded
-`disableReaderMode` → `enableReaderMode` sequence. It checks active-session,
-foreground and stopped state before disabling and again before enabling. This
-reset applies only to the dedicated reader; ordinary reader activation and the
-shared physical-close barrier keep their existing behavior. A callback without
-`android.nfc.tech.NfcF` is ignored before claiming `DISCOVERING`, so an incompatible
-old tag cannot consume the dedicated session's one discovery response.
+`NfcDiscoveryLifecycle` starts each discovery with a guarded `disableReaderMode` →
+`enableReaderMode` sequence. It checks active-session, foreground and stopped
+state before disabling and again before enabling. An NFC-F-only session requires
+`android.nfc.tech.NfcF` in the callback before claiming `DISCOVERING`. The
+ISO-DEP-specific probe likewise requires `android.nfc.tech.IsoDep`.
 
 The dedicated session has a **55-second native discovery deadline**, starting
 when the session is registered. Its callback acts only on that same active,
@@ -176,8 +186,14 @@ until this sweep finishes**, and background cleanup never disables successor rea
 mode or reads successor handles. No tag `connect`, `transceive`, `readBlock` or
 `close` runs on the main looper.
 
-Repeated close of a known retired ID joins the same retirement or returns its
-recorded outcome. It never performs another close or touches the current session.
+The ordinary Dart scan waits for the captured session's close reply after acquisition
+and before reference-data processing, completion callbacks and archive writes. A
+physical release error remains visible alongside any usable observations. Each
+published FeliCa system uses the IDm returned by polling that system.
+
+Repeated close of a known retired ID joins an unfinished retirement. After a
+failed sweep it retries only unresolved actions on the old handles. A confirmed
+close stays idempotent and a retry never changes the current session.
 Unknown/stale IDs return `STALE_SESSION` without disabling reader mode. Retired IDs
 and duplicate prevention are scoped to the native controller lifetime; Dart IDs
 must remain unique across Activity/engine recreation as well.
@@ -187,7 +203,7 @@ as success. After **10 seconds**, an unfinished close replies `NFC_CLOSE_FAILED`
 with `details.closing == true` and `reason == 'close_timeout'`. The physical close
 continues, and the successor connection still waits behind the retirement barrier.
 Repeating close while that timeout persists returns the same unfinished outcome;
-after retirement completes, a repeated close returns its final outcome. Each
+after retirement completes, a repeated close returns success or retries failed actions. Each
 individual MethodChannel request receives at most one final reply. Read/discovery
 requests cancelled by stop are completed immediately, independently of close time.
 The parent's old one-second Dart stop timeout must not be treated as proof of release.
@@ -224,8 +240,7 @@ felicaConnected, timestamp
 `stage`, `exception` (Java class name) and nullable `message`; failed optional probes
 do not discard the other metadata. `ats` remains an alias of historical bytes and
 is **not** the full ATS. Existing uppercase spaced-hex encoding and card descriptions
-are retained. ISO-DEP remains preferred; NFC-F is connected only if ISO-DEP did not
-connect. Timeouts remain ISO-DEP 5000 ms and NFC-F 3000 ms. The existing best-effort
+are retained. Full reader mode prefers ISO-DEP and falls back to NFC-F. NFC-F-only discovery explicitly selects NFC-F. Timeouts remain ISO-DEP 5000 ms and NFC-F 3000 ms. The existing best-effort
 MIFARE block-0 read is preserved; no authentication or new card capability is added.
 
 ## NFC errors

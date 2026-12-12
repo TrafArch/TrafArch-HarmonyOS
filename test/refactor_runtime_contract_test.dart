@@ -41,7 +41,7 @@ void main() {
       expect(kb.cities.lookup('1210')!.name, contains('石家庄'));
       expect(kb.cuCities!.lookup('1210')!.name, contains('锦州'));
       expect(kb.cuRepository!.busRouteCount, 13852);
-      expect(kb.tuStations!.stationCount, 8119);
+      expect(kb.tuStations!.stationCount, 8136);
       expect(kb.cities.lookup('5210')!.name, '武汉');
       expect(kb.cities.lookup('5840')!.name, '深圳');
       final package = await ReferencePackage.open('CU', bundle: rootBundle);
@@ -209,13 +209,13 @@ void main() {
       try {
         expect(
           package.hash,
-          'c5fabb5524e8d64aa815b24e0868d4de1fbe54c488a778915d06616d3829b151',
+          'de19459b9c14d38831530d9ed71b43cf3e8f19e1afbf3a65cd2edccdbf4e379d',
         );
         expect(
           package.db
               .select('SELECT COUNT(*) AS c FROM all_records')
               .single['c'],
-          8119,
+          8136,
         );
         expect(
           File('${cache.path}/tu-${package.hash}.sqlite').existsSync(),
@@ -320,6 +320,11 @@ void main() {
       await scan.stop();
       final second = scan.scanOnce();
       final newId = channel.pending.keys.last;
+      expect(newId.substring(0, 24), oldId.substring(0, 24));
+      expect(
+        int.parse(newId.substring(24), radix: 16),
+        int.parse(oldId.substring(24), radix: 16) + 1,
+      );
       channel.pending[oldId]!.complete(_tag(oldId));
       await first;
       expect(channel.closed, everyElement(oldId));
@@ -504,6 +509,7 @@ class _Coordinator extends CardReadCoordinator {
     required Future<List<int>> Function(List<int>) felica,
     required void Function(String) onStage,
     required void Function(int) onProgress,
+    Future<NfcScanResult?> Function(NfcProbeRadio)? selectRadio,
   }) async {
     reads++;
     return const UnsupportedReadOutcome();

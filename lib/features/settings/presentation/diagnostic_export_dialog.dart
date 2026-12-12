@@ -1,32 +1,60 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+
+import '../../../gallery/gallery_popup.dart';
 
 import '../../../app/app_dependencies.dart';
 import '../../../platform/storage/app_logger.dart';
 import '../../../shared/diagnostics/diagnostic_event.dart';
 
+// One manager per originating route, including the wait for its first disk snapshot.
+final _openManagers = Expando<bool Function()>();
+
 Future<void> showDiagnosticExportDialog(
   BuildContext context,
-  AppDependencies app,
-) async {
+  AppDependencies app, {
+  bool Function()? canPresent,
+}) async {
+  final origin = ModalRoute.of(context) ?? context;
+  if (_openManagers[origin]?.call() == true) return;
+  var presenting = false;
+  bool ownsRequest() =>
+      presenting || (context.mounted && canPresent?.call() != false);
+  _openManagers[origin] = ownsRequest;
+  // A prune can finish between reading the snapshot and mounting the dialog.
+  final pruned = app.diagnostics.prunedSessions.listen(null)..pause();
   try {
     final sessions = await app.diagnostics.sessions();
-    if (!context.mounted) return;
-    await showDialog<void>(
+    if (!context.mounted || canPresent?.call() == false) return;
+    presenting = true;
+    await showGalleryDialog<void>(
       context: context,
-      builder: (_) => _DiagnosticExportDialog(app: app, sessions: sessions),
+      builder: (_) =>
+          _DiagnosticExportDialog(app: app, sessions: sessions, pruned: pruned),
     );
   } catch (_) {
-    if (context.mounted) {
+    if (context.mounted && canPresent?.call() != false) {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('日志读取失败，请稍后重试。')));
     }
+  } finally {
+    if (identical(_openManagers[origin], ownsRequest)) {
+      _openManagers[origin] = null;
+    }
+    await pruned.cancel();
   }
 }
 
 class _DiagnosticExportDialog extends StatefulWidget {
-  const _DiagnosticExportDialog({required this.app, required this.sessions});
+  const _DiagnosticExportDialog({
+    required this.app,
+    required this.sessions,
+    required this.pruned,
+  });
   final AppDependencies app;
   final List<DiagnosticSession> sessions;
+  final StreamSubscription<String> pruned;
   @override
   State<_DiagnosticExportDialog> createState() =>
       _DiagnosticExportDialogState();
@@ -40,6 +68,69 @@ class _DiagnosticExportDialogState extends State<_DiagnosticExportDialog> {
   };
   bool busy = false;
   String? error;
+
+  final _refreshing = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.pruned.onData((id) {
+      if (!mounted || !sessions.any((session) => session.id == id)) return;
+      setState(() {
+        sessions = [
+          for (final session in sessions)
+            if (session.id != id) session,
+        ];
+        selected.remove(id);
+      });
+    });
+    widget.pruned.resume();
+    widget.app.diagnostics.addListener(_refreshEndedSessions);
+    // A session may have ended while the opening snapshot was being read.
+    _refreshEndedSessions();
+  }
+
+  void _refreshEndedSessions() {
+    final diagnostics = widget.app.diagnostics;
+    final ended = {
+      for (final session in sessions)
+        if (session.running &&
+            !diagnostics.isRecording(session.id) &&
+            !_refreshing.contains(session.id))
+          session.id,
+    };
+    if (ended.isNotEmpty) _reload(ended);
+  }
+
+  Future<void> _reload(Set<String> ids) async {
+    _refreshing.addAll(ids);
+    try {
+      final latest = {
+        for (final s in await widget.app.diagnostics.sessions(ids: ids))
+          s.id: s,
+      };
+      if (!mounted) return;
+      setState(() {
+        sessions = [
+          for (final s in sessions)
+            if (ids.contains(s.id)) ?latest[s.id] else s,
+        ];
+        selected.removeWhere(
+          (id) => ids.contains(id) && !latest.containsKey(id),
+        );
+      });
+    } catch (_) {
+      if (mounted) setState(() => error = '日志状态刷新失败，请重新打开日志管理器。');
+    } finally {
+      _refreshing.removeAll(ids);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.app.diagnostics.removeListener(_refreshEndedSessions);
+    super.dispose();
+  }
 
   Future<void> _export() async {
     setState(() {
@@ -59,7 +150,7 @@ class _DiagnosticExportDialogState extends State<_DiagnosticExportDialog> {
   }
 
   Future<void> _delete() async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showGalleryDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('清理所选日志？'),
@@ -113,7 +204,7 @@ class _DiagnosticExportDialogState extends State<_DiagnosticExportDialog> {
                   ? '读卡'
                   : session.isQr
                   ? '二维码'
-                  : '应用'} · ${time == null ? '时间未知' : AppLogger.formatTimestamp(time.toLocal())}',
+                  : '类型未知'} · ${time == null ? '时间未知' : AppLogger.formatTimestamp(time.toLocal())}',
       ),
       subtitle: Text(
         '${session.statusText} · ${(session.bytes / 1024).toStringAsFixed(1)} KiB'

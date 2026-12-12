@@ -1,12 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
-import 'package:uuid/uuid.dart';
 
 import '../../../platform/nfc/felica_channel.dart';
 import '../../../platform/nfc/nfc_models.dart';
 import '../../../platform/nfc/nfc_service.dart';
+import '../../../platform/nfc/nfc_session_id.dart';
 import '../../../platform/nfc/transport_failure_mapper.dart';
+import '../../../protocols/felica/felica.dart' show FelicaReadState;
 import '../../../protocols/transport/transport_failure.dart';
 import '../domain/card_read_outcome.dart';
 import '../domain/captured_frame.dart';
@@ -46,8 +47,11 @@ class ScanController extends OwnedNotifier {
   Future<void> Function(CardReadOutcome, String, DateTime, bool Function())?
   onCompleted;
   void Function()? onStarted;
+  void Function(NfcScanResult tag)? onTagDiscovered;
   ScanPhase phase = ScanPhase.idle;
   String? _session;
+  // A logical capture can own successive physical sessions, never concurrently.
+  final _probeSessions = <String, String>{};
   NfcScanResult? tag;
   CardReadOutcome? outcome;
   String? error;
@@ -84,7 +88,7 @@ class ScanController extends OwnedNotifier {
 
   Future<void> scanOnce() async {
     if (disposed || scanning) return;
-    final id = const Uuid().v4();
+    final id = nextNfcSessionId();
     final recording = _ScanRecording(diagnostics?.startSession(id));
     recording.started = recording.sink?.recording == true;
     _recordings[id] = recording;
@@ -157,9 +161,23 @@ class ScanController extends OwnedNotifier {
       }
       autoScanConsumed = true;
       phase = ScanPhase.reading;
+      onTagDiscovered?.call(found);
       notifyListeners();
+      int? primaryFrames;
+      TransportFailure? primaryFailure;
+      int? primaryTrace;
       final result = await coordinator.read(
         found,
+        selectRadio: native is NfcProbeChannel
+            ? (radio) {
+                if (primaryFrames == null) {
+                  primaryFrames = _frames.length;
+                  primaryTrace = _trace.length;
+                  primaryFailure = _terminalFailure;
+                }
+                return _selectRadio(native, id, radio);
+              }
+            : null,
         apdu: (bytes) => _exchange(id, bytes, false),
         felica: (bytes) => _exchange(id, bytes, true),
         onStage: (stage) {
@@ -181,6 +199,17 @@ class ScanController extends OwnedNotifier {
         },
       );
       if (!_current(id)) return;
+      if (primaryFrames case final count?
+          when result is! TransitReadOutcome || result.felica == null) {
+        // Frames from an unbound companion must never enter a card archive.
+        // The consented session trace retains the attempted probe as such.
+        _frames.removeRange(count, _frames.length);
+        _trace.removeRange(primaryTrace!, _trace.length);
+        if (recording.frames.length > count) {
+          recording.frames.removeRange(count, recording.frames.length);
+        }
+        _terminalFailure = primaryFailure;
+      }
       // All physical frames have been copied. The attempt ID remains owned by
       // this scan for decoding/publication, independently of the radio handle.
       releaseRequested = true;
@@ -190,10 +219,10 @@ class ScanController extends OwnedNotifier {
       final applications = switch (result) {
         TransitReadOutcome(:final applications) ||
         UnsupportedReadOutcome(:final applications) => applications,
-        FelicaReadOutcome() => null,
+        FelicaReadOutcome(:final applications) => applications,
       };
       _terminalFailure ??= applications
-          ?.map((a) => a.transportFailure)
+          .map((a) => a.transportFailure)
           .whereType<TransportFailure>()
           .where((f) => f.stopsSession)
           .firstOrNull;
@@ -251,6 +280,22 @@ class ScanController extends OwnedNotifier {
           'frames': recording.frameCount,
         },
       );
+      if (result case FelicaReadOutcome(:final card)
+          when card.idm == null && card.state == FelicaReadState.malformed) {
+        final status = card.statuses.firstWhere(
+          (s) => s.state == FelicaReadState.malformed,
+        );
+        error = '${status.stage}：${status.message}';
+        _errorCode = 'FELICA_MALFORMED';
+        recording.result = DiagnosticOutcome.failed;
+        recording.sink?.event(
+          'scan_error',
+          level: DiagnosticSeverity.error,
+          data: {'errorCode': _errorCode, 'error': error},
+        );
+        phase = ScanPhase.failed;
+        return;
+      }
       if (_terminalFailure case final failure?) {
         error = failure.toString();
         _errorCode = failure.code;
@@ -309,6 +354,44 @@ class ScanController extends OwnedNotifier {
     }
   }
 
+  Future<NfcScanResult?> _selectRadio(
+    NfcProbeChannel native,
+    String id,
+    NfcProbeRadio radio,
+  ) async {
+    void checkCurrent() {
+      if (!_current(id)) throw PlatformException(code: 'STALE_SESSION');
+    }
+
+    checkCurrent();
+    await native.closeSession(_probeSessions[id] ?? id);
+    checkCurrent();
+    final physicalId = nextNfcSessionId();
+    _probeSessions[id] = physicalId;
+    final recording = _recordings[id];
+    recording?.selectedApplication = null;
+    recording?.selectedDirectory = null;
+    final NfcScanResult? next;
+    try {
+      next = await native.probeSession(physicalId, radio);
+    } on PlatformException catch (failure) {
+      checkCurrent();
+      if (failure.code == 'NFC_SCAN_FAILED' ||
+          failure.code == 'NFC_DISCOVERY_TIMEOUT') {
+        return null;
+      }
+      rethrow;
+    }
+    checkCurrent();
+    if (next != null && next.sessionId != physicalId) {
+      throw PlatformException(code: 'STALE_SESSION');
+    }
+    // A terminal error on the closed radio does not invalidate this new
+    // physical connection. Its original failed frame remains in diagnostics.
+    if (next != null) _terminalFailure = null;
+    return next;
+  }
+
   Future<List<int>> _exchange(String id, List<int> bytes, bool isFelica) async {
     if (!_current(id)) {
       throw const TransportFailure(
@@ -345,14 +428,15 @@ class ScanController extends OwnedNotifier {
       },
     );
     try {
+      final physicalId = _probeSessions[id] ?? id;
       final nfc = channel;
       final nfcF = felicaChannel;
       final response = isFelica
           ? (nfcF is SessionFelicaChannel
-                ? await nfcF.exchangeSession(id, bytes)
+                ? await nfcF.exchangeSession(physicalId, bytes)
                 : await nfcF.transceive(bytes))
           : (nfc is SessionNfcChannel
-                ? await nfc.exchangeSession(id, bytes)
+                ? await nfc.exchangeSession(physicalId, bytes)
                 : await nfc.transceive(bytes));
       // A delivered response is evidence for its captured attempt even if UI
       // publication was cancelled while the physical exchange was pending.
@@ -527,7 +611,8 @@ class ScanController extends OwnedNotifier {
     try {
       final native = channel;
       if (native is SessionNfcChannel) {
-        await native.closeSession(id);
+        await native.closeSession(_probeSessions[id] ?? id);
+        _probeSessions.remove(id);
       } else if (_session == id || (_session == null && _closing == id)) {
         await native.stopScan();
       } else {

@@ -15,9 +15,13 @@ abstract interface class GalleryLiveAdapter {
   Future<void> rename(String name);
   Future<void> setAutoSave(bool value);
   Future<void> setIncludeOverdraft(bool value);
+  Future<void> setIncludeOctopusOverdraft(bool value);
   Future<void> setLogs(bool value);
   Future<void> setHaptic(bool value);
   Future<void> setMonet(bool value);
+  Future<void> setThemeMode(ThemeMode value);
+  Future<void> setManualPalette(String value);
+  Future<void> setDockedNavigation(bool value);
 }
 
 enum GalleryPage {
@@ -28,6 +32,7 @@ enum GalleryPage {
   footprints,
   detail,
   settings,
+  overdraftSettings,
   knowledge,
   qr,
   feedback,
@@ -68,6 +73,24 @@ enum GalleryReadState { unread, reading, success, failed }
 
 enum GalleryRouteKind { main, page, qrAcquisition, overlay }
 
+/// Selection retained by one city route, including its search highlight.
+class GalleryKnowledgeSelection {
+  GalleryKnowledgeSelection(
+    this.city, {
+    this.line,
+    this.station,
+    this.code,
+    this.source,
+    required this.reveal,
+  });
+  final GalleryKnowledgeCityView city;
+  final String? line;
+  String? station;
+  String? code;
+  final String? source;
+  final int reveal;
+}
+
 /// A stable presentation entry. Payload belongs to this route, including while
 /// it is animating out; it must not be read from the next selected route.
 @immutable
@@ -80,6 +103,7 @@ class GalleryRouteEntry {
     this.qrView = 'inspect',
     this.overlay,
     this.trip,
+    this.knowledge,
     this.license,
     this.exportText = '',
     this.exportTitle = '',
@@ -93,6 +117,7 @@ class GalleryRouteEntry {
   final String qrView;
   final GalleryOverlay? overlay;
   final GalleryRecord? trip;
+  final GalleryKnowledgeSelection? knowledge;
   final LicenseEntry? license;
   final String exportText, exportTitle;
   final Rect? anchor;
@@ -159,6 +184,7 @@ class GalleryController extends ChangeNotifier {
   bool hasRead = false;
   bool autoSave = false;
   bool includeOverdraft = false;
+  bool includeOctopusOverdraft = false;
   bool monet = true;
   bool logsEnabled = false;
 
@@ -178,22 +204,13 @@ class GalleryController extends ChangeNotifier {
   bool knowledgeMetadata = false;
   final Set<String> knowledgeExpanded = {};
 
-  /// 城市详情页的导航参数（体系 + 城市标识 + 线路/编码摘要）。
-  /// 首页城市卡片与搜索城市结果都写入这里，详情页据此渲染。
-  GalleryKnowledgeCityView? selectedKnowledgeCity;
+  GalleryKnowledgeSelection? _knowledge;
+  int _nextKnowledgeReveal = 0;
+  GalleryKnowledgeCityView? get selectedKnowledgeCity => _knowledge?.city;
+  String? get knowledgeCityLine => _knowledge?.line;
+  String? get knowledgeCityStation => _knowledge?.station;
+  String? get knowledgeCityCode => _knowledge?.code;
 
-  /// 从搜索结果进入城市页时要定位的线路／站点（名称）。首页城市卡入口为
-  /// null；城市页据此预先展开线路卡并滚动到卡片。
-  String? knowledgeCityLine;
-  String? knowledgeCityStation;
-
-  /// 编码搜索结果要原样展示的匹配值。两级 IA 下编码详情并入城市页
-  /// （spec §2.1、§12），原始编码在城市页的线路卡／站点行展示。
-  String? knowledgeCityCode;
-
-  /// 每次搜索定位自增一次，城市页只消费一次滚动（单调递增，不在 reset 里
-  /// 回退，避免与页面已消费的 token 撞号）。
-  int knowledgeCityReveal = 0;
   final Set<String> expanded = {};
   final List<String> logs = [];
   GalleryRecord? selectedTrip;
@@ -222,7 +239,25 @@ class GalleryController extends ChangeNotifier {
   GalleryCard get selectedCard =>
       cards.firstWhere((c) => c.id == selectedCardId, orElse: () => current);
 
-  List<GalleryCard> get savedCards => cards.where((c) => c.saved).toList();
+  List<String> _walletOrder = const [];
+
+  List<GalleryCard> get savedCards {
+    final saved = cards.where((c) => c.saved).toList();
+    if (_walletOrder.isEmpty) return saved;
+    final remaining = {for (final card in saved) card.id: card};
+    final ranked = [for (final id in _walletOrder) ?remaining.remove(id)]
+        .iterator;
+    // New cards retain their positions in the live index. Previously arranged
+    // cards fill the other positions in the user's session order.
+    return [
+      for (final card in saved)
+        if (remaining.containsKey(card.id))
+          card
+        else
+          (ranked..moveNext()).current,
+    ];
+  }
+
   List<GalleryScene> get visibleScenes => data.scenes
       .where((scene) => scene.query['screen'] != 'footprints')
       .toList(growable: false);
@@ -232,11 +267,6 @@ class GalleryController extends ChangeNotifier {
       ? page
       : _history.firstWhere((p) => p.index < 5, orElse: () => GalleryPage.home);
   List<GalleryRouteEntry> get navigationStack => List.unmodifiable(_routes);
-  bool get canGoBack =>
-      overlay != null ||
-      qr.view != 'inspect' && page == GalleryPage.qr ||
-      _history.isNotEmpty;
-
   void _syncNavigation() {
     final desired =
         <
@@ -292,12 +322,21 @@ class GalleryController extends ChangeNotifier {
               (d.kind == GalleryRouteKind.main || old.page == d.page) &&
               old.qrView == d.qrView &&
               old.overlay == d.overlay;
-          if (prefixMatches) return old!;
+          final currentCity =
+              d.kind == GalleryRouteKind.page &&
+              d.page == GalleryPage.knowledgeCity &&
+              page == d.page &&
+              i == desired.length - (overlay == null ? 1 : 2);
+          if (prefixMatches &&
+              (!currentCity || identical(old!.knowledge, _knowledge))) {
+            return old!;
+          }
           return GalleryRouteEntry(
             id: '$generation:${_routeSerial++}',
             kind: d.kind,
             page: d.page,
             cardId: selectedCardId,
+            knowledge: d.page == GalleryPage.knowledgeCity ? _knowledge : null,
             qrView: d.qrView,
             overlay: d.overlay,
             trip: selectedTrip == null ? null : Map.unmodifiable(selectedTrip!),
@@ -377,6 +416,7 @@ class GalleryController extends ChangeNotifier {
     overlay = null;
     readState = GalleryReadState.unread;
     hasRead = autoSave = includeOverdraft = logsEnabled = docked = false;
+    includeOctopusOverdraft = false;
     monet = true;
     hapticEnabled = true;
     themeMode = ThemeMode.system;
@@ -389,16 +429,14 @@ class GalleryController extends ChangeNotifier {
     knowledgeTab = 'tu';
     knowledgeMetadata = false;
     knowledgeExpanded.clear();
-    selectedKnowledgeCity = null;
-    knowledgeCityLine = null;
-    knowledgeCityStation = null;
-    knowledgeCityCode = null;
+    _knowledge = null;
     expanded.clear();
     logs.clear();
     selectedTrip = null;
     selectedLicense = null;
     licenseParagraphs.clear();
     _removedCards.clear();
+    _walletOrder = const [];
     sceneId = null;
     generation++;
   }
@@ -451,6 +489,14 @@ class GalleryController extends ChangeNotifier {
     } else if (_history.isNotEmpty) {
       if (page == GalleryPage.qr) qr.cancel(notify: false);
       page = _history.removeLast();
+      if (page == GalleryPage.knowledgeCity) {
+        _knowledge = _routes
+            .lastWhere(
+              (route) =>
+                  route.kind == GalleryRouteKind.page && route.page == page,
+            )
+            .knowledge;
+      }
     }
     notifyListeners();
   }
@@ -486,40 +532,34 @@ class GalleryController extends ChangeNotifier {
 
   /// 首页城市卡片入口：携带城市标识进入二级城市详情页。
   void openKnowledgeCity(GalleryKnowledgeCityView city) {
-    selectedKnowledgeCity = city;
-    knowledgeCityLine = null;
-    knowledgeCityStation = null;
-    knowledgeCityCode = null;
-    navigate(GalleryPage.knowledgeCity);
+    _knowledge = GalleryKnowledgeSelection(
+      city,
+      reveal: ++_nextKnowledgeReveal,
+    );
+    _openKnowledgeCityRoute();
   }
 
   void openKnowledgeResult(GalleryKnowledgeResult result) {
-    if (result.kind == GalleryKnowledgeKind.city) {
-      selectedKnowledgeCity = GalleryKnowledgeCityView.fromCity(result.city);
-      knowledgeCityLine = null;
-      knowledgeCityStation = null;
-      knowledgeCityCode = null;
-      _openKnowledgeCityRoute();
-      return;
-    }
     // spec §7.1／§12：线路、站点、编码结果一律定位到二级城市详情页。
     // 编码详情并入城市页：预先展开含该编码的线路卡，并在站点行原样展示
     // 匹配编码，不再创建站点详情路由（spec §2.1）。
     final line = result.line;
-    if (line == null) return;
     final city = GalleryKnowledgeCityView.fromCity(result.city);
-    selectedKnowledgeCity = city;
-    knowledgeCityLine = line.name;
-    knowledgeCityStation = result.kind == GalleryKnowledgeKind.line
-        ? null
-        : result.station?.name;
-    knowledgeCityCode = result.kind == GalleryKnowledgeKind.code
-        ? result.code
-        : null;
-    knowledgeExpanded.add(
-      GalleryKnowledgeLineView.idFor(city.system, city.code, line.name),
+    _knowledge = GalleryKnowledgeSelection(
+      city,
+      line: line?.name,
+      station: result.kind == GalleryKnowledgeKind.line
+          ? null
+          : result.station?.name,
+      code: result.kind == GalleryKnowledgeKind.code ? result.code : null,
+      source: result.source,
+      reveal: ++_nextKnowledgeReveal,
     );
-    knowledgeCityReveal++;
+    if (line != null) {
+      knowledgeExpanded.add(
+        GalleryKnowledgeLineView.idFor(city.system, city.code, line.name),
+      );
+    }
     _openKnowledgeCityRoute();
   }
 
@@ -605,6 +645,13 @@ class GalleryController extends ChangeNotifier {
     }
     if (oldIndex == newIndex) return;
     ordered.insert(newIndex, ordered.removeAt(oldIndex));
+    if (live != null) {
+      update(
+        () => _walletOrder = [for (final card in ordered) card.id],
+        '调整卡包顺序',
+      );
+      return;
+    }
     final saved = ordered.iterator;
     update(() {
       cards = [
@@ -637,8 +684,9 @@ class GalleryController extends ChangeNotifier {
         removal.generation != generation ||
         !identical(_removedCards[removal.card.id], removal) ||
         !cards.contains(removal.card) ||
-        removal.card.saved)
+        removal.card.saved) {
       return false;
+    }
     update(() {
       removal.card.saved = true;
       _removedCards.remove(removal.card.id);
@@ -665,6 +713,25 @@ class GalleryController extends ChangeNotifier {
       return;
     }
     update(() => includeOverdraft = value, '修改上海透支显示');
+  }
+
+  void setIncludeOctopusOverdraft(bool value) {
+    if (live != null) {
+      unawaited(live!.setIncludeOctopusOverdraft(value));
+      return;
+    }
+    update(() => includeOctopusOverdraft = value, '修改八达通透支显示');
+  }
+
+  String balanceFor(GalleryCard card) {
+    if (includeOctopusOverdraft &&
+        card.currency == GalleryCurrency.hkd &&
+        card.applications.contains('octopus')) {
+      final amount = card.octopusInclusiveBalanceMinor;
+      if (amount != null) return GalleryCurrency.hkd.format(amount);
+      if (!card.unknownBalance) return '含透支额度余额未读取';
+    }
+    return card.balance(includeOverdraft);
   }
 
   void setLogs(bool value) {
@@ -698,6 +765,30 @@ class GalleryController extends ChangeNotifier {
       return;
     }
     update(() => monet = value);
+  }
+
+  void setThemeMode(ThemeMode value) {
+    if (live != null) {
+      unawaited(live!.setThemeMode(value));
+      return;
+    }
+    update(() => themeMode = value);
+  }
+
+  void setManualPalette(String value) {
+    if (live != null) {
+      unawaited(live!.setManualPalette(value));
+      return;
+    }
+    update(() => palette = value);
+  }
+
+  void setDockedNavigation(bool value) {
+    if (live != null) {
+      unawaited(live!.setDockedNavigation(value));
+      return;
+    }
+    update(() => docked = value);
   }
 
   void export({bool all = false, bool log = false}) {

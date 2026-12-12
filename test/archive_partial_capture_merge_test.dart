@@ -4,10 +4,48 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:transit_card_analyzer/features/archive/application/archive_history.dart';
 import 'package:transit_card_analyzer/features/archive/data/app_database.dart';
 import 'package:transit_card_analyzer/features/archive/data/card_repository.dart';
+import 'package:transit_card_analyzer/features/archive/domain/card_session_snapshot.dart';
 import 'package:transit_card_analyzer/features/archive/presentation/archive_trip_presenter.dart';
 import 'package:transit_card_analyzer/features/trips/journey_presentation.dart';
+import 'package:transit_card_analyzer/gallery/gallery_archive_spending.dart';
 
 void main() {
+  test('部分重读沿用同一应用最近一次已读取的有效期', () {
+    String capture(String aid, [String? expiry, int? observedAt]) =>
+        CardSessionSnapshot(
+          context: ArchiveContext(systemId: 'tunion', applicationId: aid),
+          extensions: {
+            'cardExpiryDate': ?expiry,
+            if (observedAt != null)
+              'capturedAt': DateTime.fromMillisecondsSinceEpoch(
+                observedAt,
+                isUtc: true,
+              ).toIso8601String(),
+          },
+        ).encode();
+    final other = capture('other-wallet', '2040-01-01');
+    final partial = capture('wallet');
+    expect(_history([other, partial]).expiryDate, isNull);
+    expect(
+      _history([
+        capture('wallet', '2029-12-31'),
+        capture('wallet', '2032-03-04'),
+        other,
+        partial,
+      ]).expiryDate,
+      DateTime(2032, 3, 4),
+    );
+    // An equivalent re-read replaces its original batch in place.
+    expect(
+      _history([
+        capture('wallet', '2029-12-31', 3),
+        capture('wallet', '2032-03-04', 2),
+        partial,
+      ]).expiryDate,
+      DateTime(2029, 12, 31),
+    );
+  });
+
   test('哈尔滨重读补足同笔异地地铁的站名，旧流水与新批次共用一个展示条目', () {
     final old = _harbinRecord();
     final current = _harbinRecord(mirror: true);
@@ -51,6 +89,27 @@ void main() {
       events: 3,
       completed: 0,
     );
+  });
+
+  test('哈尔滨补足站名后同一扣款只统计一次，冲突和同批重复仍保留', () {
+    final enriched = _harbinRecord(mirror: true);
+    for (final captures in [
+      [_harbinRecord(), enriched],
+      [enriched, _harbinRecord()],
+    ]) {
+      final spending = projectGalleryArchiveSpending(_history(captures));
+      expect(spending.total, 400);
+      expect(spending.entries.single.record['title'], '上海火车站');
+    }
+    for (final (other, total) in [
+      (_harbinRecord(balance: 8800), 800),
+      (_harbinRecord(duplicate: true), 1200),
+    ]) {
+      final spending = projectGalleryArchiveSpending(
+        _history([other, enriched]),
+      );
+      expect(spending.total, total);
+    }
   });
 
   test('分类缺失的重复交易由唯一完整行程吸收且保留原事件来源及快照', () {

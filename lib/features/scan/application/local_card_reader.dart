@@ -5,10 +5,10 @@ import '../../../protocols/transit/local/cards/macau_pass_card.dart';
 import '../../../protocols/transit/local/cards/shenzhentong.dart';
 import '../../../protocols/transit/local/cards/wuhan_tong_card.dart';
 import '../../../protocols/transit/local/local_card_models.dart';
+import '../../../protocols/transit/local/local_hex.dart';
 import '../../../protocols/transit/local/trips/trip_dedup.dart';
 import '../../../protocols/transit/local/trips/trip_records.dart';
 import '../../../protocols/transit/multiapp/application_evidence.dart';
-import '../../../protocols/transit/tunion/tunion_cash_log.dart';
 import '../../../protocols/transit/tunion/tunion_models.dart';
 import '../../../protocols/transport/transport_failure.dart';
 import 'beijing_df1001_scan.dart';
@@ -49,9 +49,6 @@ typedef IsoDepScan = ({
 const _walletNames = {
   'lingnan_appy': '岭南通资料（PAY.APPY）',
   'lingnan': '岭南通钱包（PAY.TICL）',
-  'tu': '交通联合',
-  'cu': '城市一卡通',
-  'tuCash': '交通联合电子现金',
   'macau': MacauPassCard.moduleName,
   'shenzhen': Shenzhentong.moduleName,
   'wuhan': '武汉通（AP1.WHCTC）',
@@ -60,6 +57,9 @@ const _walletNames = {
   'suzhou_suxin': suzhouCitizenCardName,
   'suzhou_cika': '苏州计次',
   'tft': '天府通',
+  'cu': '城市一卡通',
+  'tuCash': '交通联合电子现金',
+  'tu': '交通联合',
 };
 
 /// One serial pass over known read-only transport applications. Recognition of
@@ -161,6 +161,38 @@ class LocalCardReader {
         );
         return;
       }
+      if (id == 'macau') {
+        final decodedRow = records.any(
+          (row) =>
+              MacauPassCard.amountMinor(row) != null ||
+              row.timestamp.millisecondsSinceEpoch != 0,
+        );
+        if (info.cardNumber.isEmpty &&
+            info.observedBalance == null &&
+            !decodedRow) {
+          record(
+            ApplicationEvidence(
+              appId: id,
+              displayName: name,
+              state: ApplicationProbeState.confirmed,
+              probed: true,
+              confirmed: true,
+              records: List.unmodifiable(records),
+              payload: ReadResult(
+                info: info,
+                records: List.unmodifiable(records),
+                extras: extras,
+                readError: error,
+                transportFailure: failure,
+              ),
+              readError: error,
+              transportFailure: failure,
+            ),
+          );
+          return;
+        }
+        error ??= extras.slots['macau.recordIssue'];
+      }
       if (identityOnly) {
         if (info.cardNumber.isEmpty) error ??= '应用卡号未读取';
       } else if (info.observedBalance == null) {
@@ -214,43 +246,8 @@ class LocalCardReader {
     );
     callback.onProgress(10);
 
-    TuCuWalletScanResult? standard;
-    if (stopped == null) {
-      standard = await TuCuWalletScan(exchange, onStage: onStage).read();
-      record(standard.tu.evidence);
-      record(standard.cu.evidence);
-      if (stopped == null) {
-        onStage?.call('交通联合电子现金（消费日志）');
-        final log = await TUnionCashLogReader(exchange).read();
-        final name = _walletNames['tuCash']!;
-        record(
-          log.confirmed
-              ? ApplicationEvidence.succeeded(
-                  'tuCash',
-                  name,
-                  recordCount: log.records.length,
-                  readError: log.issue,
-                  transportFailure: log.transportFailure,
-                  payload: log,
-                )
-              : log.transportFailure != null
-              ? ApplicationEvidence.failed(
-                  'tuCash',
-                  name,
-                  readError: log.issue,
-                  transportFailure: log.transportFailure,
-                )
-              : ApplicationEvidence.rejected('tuCash', name),
-        );
-      }
-    }
-    callback.onProgress(55);
     final macau = MacauPassCard(exchange);
-    await local(
-      'macau',
-      (info, rows, _) => macau.select(info, rows),
-      (info, rows, _) => macau.readBalanceAndRecords(info, rows),
-    );
+    await local('macau', macau.select, macau.readBalanceAndRecords);
     final szt = Shenzhentong(exchange);
     await local('shenzhen', (info, rows, extras) async {
       extras.slots['szt.probed'] = true;
@@ -282,7 +279,7 @@ class LocalCardReader {
       onStage?.call(MotBmacScan.name);
       record(await MotBmacScan(exchange).read());
     }
-    callback.onProgress(80);
+    callback.onProgress(40);
     if (stopped == null) {
       for (final ev in await readRegisteredLocalWallets(
         send,
@@ -290,6 +287,14 @@ class LocalCardReader {
       )) {
         record(ev);
       }
+    }
+    callback.onProgress(55);
+    TuCuWalletScanResult? standard;
+    if (stopped == null) {
+      standard = await TuCuWalletScan(exchange, onStage: onStage).read();
+      record(standard.cu.evidence);
+      record(standard.cash);
+      record(standard.tu.evidence);
     }
     final evidence = List<ApplicationEvidence>.unmodifiable([
       for (final entry in _walletNames.entries)
@@ -323,6 +328,7 @@ class LocalCardReader {
       'lingnan': ?lnt,
       for (final a in apps)
         if (a.confirmed &&
+            a.state != ApplicationProbeState.confirmed &&
             a.payload is ReadResult &&
             a.appId != 'lingnan_appy' &&
             a.appId != 'lingnan' &&
@@ -346,12 +352,11 @@ class LocalCardReader {
             ? standard!.cu.readResult
             : null);
     if (data == null) {
-      final app = apps
-          .where(
-            (a) =>
-                a.confirmed && (a.appId == 'tuCash' || a.appId == 'mot_bmac'),
-          )
-          .firstOrNull;
+      final app =
+          apps.where((a) => a.appId == 'tuCash' && a.confirmed).firstOrNull ??
+          apps
+              .where((a) => a.appId == MotBmacScan.id && a.confirmed)
+              .firstOrNull;
       if (app == null) return null;
       final cash = app.appId == 'tuCash';
       return LocalReadOutcome.transit(
@@ -431,11 +436,14 @@ class LocalCardReader {
         info: TUnionCardInfo(
           applicationSerial: info.cardNumber.isEmpty ? null : info.cardNumber,
           issuerId: info.issuerCode.isEmpty ? null : info.issuerCode,
-          effectiveDate: info.issueDate,
+          effectiveDate: info.startDate ?? info.issueDate,
           expireDate: info.expiryDate,
           balanceFen: info.observedBalance,
         ),
         transactions: const [],
+        selectedAidHex: info.isMacauPass
+            ? LocalHex.bytesToHex(MacauPassCard.walletName)
+            : '',
         localCard: data,
       );
     }

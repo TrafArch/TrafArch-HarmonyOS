@@ -39,7 +39,8 @@ export class FileChannels {
   }
 
   private async handle(call: MethodCall, result: MethodResult, archive: boolean): Promise<void> {
-    const opening = archive && call.method === 'openJson';
+    const importing = archive && call.method === 'openImport';
+    const opening = importing || (archive && call.method === 'openJson');
     if (!opening && call.method !== (archive ? 'saveJson' : 'saveFile')) {
       result.notImplemented();
       return;
@@ -54,7 +55,7 @@ export class FileChannels {
     }
     this.pending = result;
     try {
-      const output = opening ? await this.openJson() : await this.saveFile(call, archive);
+      const output = opening ? await this.openArchive(importing) : await this.saveFile(call, archive);
       if (this.pending === result) result.success(output);
     } catch (error) {
       if (this.pending !== result) return;
@@ -70,10 +71,10 @@ export class FileChannels {
     }
   }
 
-  private async openJson(): Promise<Map<string, string> | null> {
+  private async openArchive(importing: boolean): Promise<Map<string, Object> | null> {
     const options = new picker.DocumentSelectOptions();
     options.maxSelectNumber = 1;
-    options.fileSuffixFilters = ['.json'];
+    if (!importing) options.fileSuffixFilters = ['.json'];
     const uris = await new picker.DocumentViewPicker(this.context).select(options);
     const uri = uris[0];
     if (!uri || this.disposed) return null;
@@ -81,24 +82,36 @@ export class FileChannels {
     const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
     try {
       this.checkArchiveSize((await fileIo.stat(file.fd)).size);
-      const decoder = util.TextDecoder.create('utf-8', { fatal: true });
       const buffer = new ArrayBuffer(64 * 1024);
-      const chunks: string[] = [];
+      const chunks: ArrayBuffer[] = [];
       let total = 0;
       while (!this.disposed) {
         const count = await fileIo.read(file.fd, buffer);
+        if (count === 0) break;
         total += count;
         this.checkArchiveSize(total);
+        chunks.push(buffer.slice(0, count));
+      }
+      if (this.disposed) return null;
+
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(new Uint8Array(chunk), offset);
+        offset += chunk.byteLength;
+      }
+      const document = new Map<string, Object>();
+      document.set('name', this.displayName(uri, importing ? '卡片备份' : '卡片数据.json'));
+      if (importing) {
+        document.set('bytes', bytes);
+      } else {
         try {
-          chunks.push(decoder.decodeToString(new Uint8Array(buffer, 0, count), { stream: count !== 0 }));
+          const decoder = util.TextDecoder.create('utf-8', { fatal: true });
+          document.set('content', decoder.decodeToString(bytes));
         } catch (_) {
           throw new DocumentError('DOCUMENT_INVALID_UTF8', '请选择 UTF-8 编码的 JSON 文件。');
         }
-        if (count === 0) break;
       }
-      const document = new Map<string, string>();
-      document.set('name', this.displayName(uri, '卡片数据.json'));
-      document.set('content', chunks.join(''));
       return document;
     } finally {
       await fileIo.close(file);
@@ -126,8 +139,12 @@ export class FileChannels {
     const uri = uris[0];
     if (!uri || this.disposed) return null;
 
-    const file = await fileIo.open(uri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+    const mode = archive ? fileIo.OpenMode.READ_WRITE : fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC;
+    const file = await fileIo.open(uri, mode);
     try {
+      if (archive && (await fileIo.stat(file.fd)).size !== 0) {
+        throw new DocumentError('DOCUMENT_WRITE_FAILED', '所选文件已有内容，请另存为新文件。');
+      }
       let remaining = bytes.buffer;
       while (remaining.byteLength > 0) {
         const written = await fileIo.write(file.fd, remaining);
@@ -143,7 +160,7 @@ export class FileChannels {
 
   private checkArchiveSize(size: number): void {
     if (size > MAX_ARCHIVE_BYTES) {
-      throw new DocumentError('DOCUMENT_TOO_LARGE', 'JSON 文件不得大于 32 MiB，请分卡导出。');
+      throw new DocumentError('DOCUMENT_TOO_LARGE', '备份文件不得大于 32 MiB，请分卡导出。');
     }
   }
 

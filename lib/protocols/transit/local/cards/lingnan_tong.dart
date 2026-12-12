@@ -2,6 +2,7 @@ library;
 
 import 'dart:typed_data';
 
+import '../../../bytes.dart';
 import '../apdu_exchange.dart';
 import '../card_aid.dart';
 import '../local_card_models.dart';
@@ -10,7 +11,6 @@ class LingnanTong {
   LingnanTong(this._apdu, {DateTime Function()? today})
     : _today = today ?? DateTime.now;
 
-  static const moduleName = '岭南通';
   final ApduExchange _apdu;
   final DateTime Function() _today;
 
@@ -55,7 +55,7 @@ class LingnanTong {
       <int>[...aid, 0x00],
       aid,
     ]) {
-      final evidence = <String, Object?>{'command': _hex(command)};
+      final evidence = <String, Object?>{'command': compactHex(command)};
       attempts.add(evidence);
       final result = await _apdu.exchange(
         command,
@@ -71,7 +71,7 @@ class LingnanTong {
         records.add(
           ApduRecord()
             ..directory = 'PAY.${name.toUpperCase()}'
-            ..commandHex = _hex(command)
+            ..commandHex = compactHex(command)
             ..response = response.raw
             ..label = 'SELECT PAY.${name.toUpperCase()}',
         );
@@ -127,23 +127,50 @@ class LingnanTong {
       records.add(
         ApduRecord()
           ..directory = 'PAY.APPY'
-          ..commandHex = _hex(command)
+          ..commandHex = compactHex(command)
           ..response = response.raw
           ..label = '岭南通基本信息',
       );
-      if (body.length >= 16) {
-        final number = _hex(body.sublist(11, 16));
-        if (RegExp(r'^[0-9]+$').hasMatch(number)) info.cardNumber = number;
-      }
-      if (body.length >= 27) info.issueDate = _fullDate(body.sublist(23, 27));
-      if (body.length >= 31) info.expiryDate = _fullDate(body.sublist(27, 31));
-      if (body.length >= 52) info.issuerCode = _hex(body.sublist(48, 52));
+      final decoded = decodeAppyInfo(body);
+      info.cardNumber = decoded.cardNumber ?? info.cardNumber;
+      if (body.length >= 27) info.issueDate = decoded.issueDate;
+      if (body.length >= 31) info.expiryDate = decoded.expiryDate;
+      if (decoded.issuerCode case final issuer?) info.issuerCode = issuer;
       if (body.length < 52) extras.slots['lnt.infoShort'] = true;
       break;
     }
 
     final stats = await _readStats(records);
     if (stats != null) extras.slots['lnt.statsRaw'] = stats;
+  }
+
+  static ({
+    String? cardNumber,
+    DateTime? issueDate,
+    DateTime? expiryDate,
+    String? issuerCode,
+  })
+  decodeAppyInfo(List<int> body) {
+    final number = body.length < 16 ? null : compactHex(body.sublist(11, 16));
+    return (
+      cardNumber: number != null && RegExp(r'^[0-9]+$').hasMatch(number)
+          ? number
+          : null,
+      issueDate: body.length < 27 ? null : _fullDate(body.sublist(23, 27)),
+      expiryDate: body.length < 31 ? null : _fullDate(body.sublist(27, 31)),
+      issuerCode: body.length < 52 ? null : compactHex(body.sublist(48, 52)),
+    );
+  }
+
+  static int? decodeWalletBalance(List<int> balance) {
+    if (balance.length != 4) return null;
+    final raw = _be(balance);
+    final low = raw & 0x7FFFFFFF;
+    return raw & 0x80000000 == 0
+        ? raw
+        : low <= 1000000
+        ? low
+        : raw - 0x100000000;
   }
 
   Future<List<int>?> _readStats(List<ApduRecord> records) => _apdu.call(
@@ -187,14 +214,8 @@ class LingnanTong {
     );
     if (balance != null) {
       extras.slots['lnt.balanceRaw'] = List<int>.of(balance);
-      if (balance.length == 4) {
-        final raw = _be(balance);
-        final low = raw & 0x7FFFFFFF;
-        info.balance = raw & 0x80000000 == 0
-            ? raw
-            : low <= 1000000
-            ? low
-            : raw - 0x100000000;
+      if (decodeWalletBalance(balance) case final decoded?) {
+        info.balance = decoded;
       } else {
         extras.slots['lnt.balanceShortOrInvalid'] = true;
       }
@@ -223,7 +244,7 @@ class LingnanTong {
         ..recordNumber = n
         ..fileSelector = 0xC4
         ..posType = type
-        ..terminalHex = _hex(body.sublist(10, 16))
+        ..terminalHex = compactHex(body.sublist(10, 16))
         ..balanceDelta = type == 0x02 ? amount : -amount
         ..isMetro = type == 0x09 && const [0x11, 0x17, 0x31].contains(subtype);
       records.add(record);
@@ -231,8 +252,8 @@ class LingnanTong {
       metadata.add({
         'recordNumber': n,
         'rawBody': List<int>.of(body),
-        'rawMonthDay': _hex(body.sublist(18, 20)),
-        'rawTime': _hex(body.sublist(20, 23)),
+        'rawMonthDay': compactHex(body.sublist(18, 20)),
+        'rawTime': compactHex(body.sublist(20, 23)),
         'subtype': subtype,
         'secondsKnown': false,
         'balanceKnown': false,
@@ -357,10 +378,6 @@ class LingnanTong {
   static int? _bcd(int b) =>
       (b >> 4) > 9 || (b & 15) > 9 ? null : (b >> 4) * 10 + (b & 15);
   static int _be(List<int> bytes) => bytes.fold(0, (v, b) => (v << 8) | b);
-  static String _hex(List<int> bytes) => bytes
-      .map((b) => b.toRadixString(16).padLeft(2, '0'))
-      .join()
-      .toUpperCase();
   static DateTime? _date(int y, int m, int d) {
     if (y < 1 || m < 1 || m > 12 || d < 1 || d > 31) return null;
     final value = DateTime.utc(y, m, d);

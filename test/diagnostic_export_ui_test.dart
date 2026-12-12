@@ -1,9 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:transit_card_analyzer/app/app_dependencies.dart';
-import 'package:transit_card_analyzer/features/settings/presentation/settings_page.dart';
 import 'package:transit_card_analyzer/features/settings/presentation/diagnostic_export_dialog.dart';
 import 'package:transit_card_analyzer/platform/storage/app_logger.dart';
 import 'package:transit_card_analyzer/platform/storage/log_exporter.dart';
@@ -87,68 +87,76 @@ void main() {
     });
   }
 
-  testWidgets('原导出按钮改名日志管理器且开关关闭也可管理导出已有记录', (tester) async {
-    await tester.binding.setSurfaceSize(const Size(800, 1100));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final logger = AppLogger(store: MemoryLogStore())..enabled = true;
+  testWidgets('日志加载期间连点只打开一个管理器，关闭后可重开', (tester) async {
+    final store = _DelayedEntries();
+    final logger = AppLogger(store: store)..enabled = true;
     logger.startSession('finished').end(DiagnosticOutcome.success);
-    logger
-        .startSession(
-          'application-old',
-          kind: DiagnosticSessionKind.application,
-        )
-        .end(DiagnosticOutcome.success);
-    logger.enabled = false;
+    await _showManagerButton(tester, logger);
+    await tester.tap(find.text('打开日志'));
+    await tester.tap(find.text('打开日志'));
+    store.gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog, skipOffstage: false), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    await tester.tap(find.text('打开日志'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+  });
+
+  for (final endsDuringOpen in [false, true]) {
+    testWidgets('录制结束后管理器更新记录并启用清理 duringOpen=$endsDuringOpen', (tester) async {
+      final store = _DelayedEntries();
+      final logger = AppLogger(store: store)..enabled = true;
+      final recording = logger.startSession('live');
+      await _showManagerButton(tester, logger);
+      await tester.tap(find.text('打开日志'));
+      await tester.pump();
+      if (endsDuringOpen) recording.end(DiagnosticOutcome.success);
+      store.gate.complete();
+      await tester.pumpAndSettle();
+      final clear = find.widgetWithText(TextButton, '清理所选');
+      if (!endsDuringOpen) {
+        expect(tester.widget<TextButton>(clear).onPressed, isNull);
+        recording.end(DiagnosticOutcome.success);
+        await tester.pumpAndSettle();
+      }
+      expect(tester.widget<TextButton>(clear).onPressed, isNotNull);
+      expect(find.textContaining('读取完成'), findsOneWidget);
+      await tester.tap(clear);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '清理'));
+      await tester.pumpAndSettle();
+      expect(find.text('暂无日志记录'), findsOneWidget);
+    });
+  }
+
+  testWidgets('录制结束触发保留上限清理后，仅导出仍存在的所选会话', (tester) async {
+    final store = MemoryLogStore();
+    final logger = AppLogger(store: store, maxSessions: 1)..enabled = true;
+    logger.startSession('older').end(DiagnosticOutcome.success);
+    await logger.flush();
+    final current = logger.startSession('current');
     final exporter = _Exporter();
-    final app = AppDependencies(
-      database: testDatabase(),
-      bundle: MissingTestAssets(),
-      settingsStore: MemorySettingsStore(),
-      logger: logger,
-      logExporter: exporter,
-    );
-    addTearDown(app.dispose);
-    await tester.pumpWidget(MaterialApp(home: SettingsPage(app: app)));
-    final entry = find.widgetWithText(ListTile, '日志管理器');
-    final toggle = find.widgetWithText(SwitchListTile, '启用运行日志');
-    expect(entry, findsOneWidget);
-    expect(find.widgetWithText(ListTile, '导出日志'), findsNothing);
-    await tester.ensureVisible(toggle);
-    await tester.tap(toggle);
+    await _showManagerButton(tester, logger, exporter: exporter);
+    await tester.tap(find.text('打开日志'));
     await tester.pumpAndSettle();
-    expect(app.loggingEnabled, isTrue);
-    expect(entry, findsOneWidget);
-    await tester.tap(toggle);
+    expect(find.byType(CheckboxListTile), findsNWidgets(2));
+    await tester.tap(find.text('全选记录'));
     await tester.pumpAndSettle();
-    expect(app.loggingEnabled, isFalse);
-    expect(entry, findsOneWidget);
-    await tester.ensureVisible(entry);
-    await tester.drag(find.byType(ListView), const Offset(0, -160));
+    current.end(DiagnosticOutcome.success);
     await tester.pumpAndSettle();
-    await tester.tap(entry);
-    await tester.pumpAndSettle();
-    expect(find.textContaining('卡号、卡片名称、卡种'), findsOneWidget);
-    expect(find.text('问题摘要'), findsNothing);
-    expect(find.byType(SegmentedButton), findsNothing);
+    expect(store.sessions.keys, ['current']);
     expect(find.byType(CheckboxListTile), findsOneWidget);
     expect(
-      tester
-          .widget<CheckboxListTile>(
-            find.ancestor(
-              of: find.textContaining('读取完成'),
-              matching: find.byType(CheckboxListTile),
-            ),
-          )
-          .value,
+      tester.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value,
       isTrue,
     );
     await tester.tap(find.widgetWithText(FilledButton, '导出'));
     await tester.pumpAndSettle();
-    expect(exporter.name, endsWith('.json'));
-    final document = jsonDecode(exporter.content!) as Map;
-    expect(document['kind'], 'full');
-    expect((document['sessions'] as List).single['sessionId'], 'finished');
-    expect(find.byType(AlertDialog), findsNothing);
+    final sessions = jsonDecode(exporter.content!)['sessions'] as List;
+    expect(sessions.single['sessionId'], 'current');
   });
 
   testWidgets('日志管理器全选后导出所有读卡会话', (tester) async {
@@ -202,5 +210,42 @@ class _Exporter implements LogExporter {
     name = fileName;
     this.content = content;
     return fileName;
+  }
+}
+
+Future<void> _showManagerButton(
+  WidgetTester tester,
+  AppLogger logger, {
+  _Exporter? exporter,
+}) async {
+  final app = AppDependencies(
+    database: testDatabase(),
+    bundle: MissingTestAssets(),
+    settingsStore: MemorySettingsStore(),
+    logger: logger,
+    logExporter: exporter ?? _Exporter(),
+  );
+  addTearDown(app.dispose);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: TextButton(
+            onPressed: () => showDiagnosticExportDialog(context, app),
+            child: const Text('打开日志'),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class _DelayedEntries extends MemoryLogStore {
+  final gate = Completer<void>();
+
+  @override
+  Future<List<LogStoreEntry>> entries() async {
+    await gate.future;
+    return super.entries();
   }
 }

@@ -78,7 +78,12 @@ void main() {
     await tester.tap(find.byTooltip('设置'));
     await tester.pumpAndSettle();
     expect(find.text('已存在的记录'), findsOneWidget);
+    await tester.tap(find.text('余额与透支额度'));
+    await tester.pumpAndSettle();
     expect(find.text('上海交通卡可透支余额'), findsOneWidget);
+    expect(find.text('八达通可透支余额'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
     expect(find.text('导出卡片记录'), findsOneWidget);
     expect(find.text('导入卡片记录'), findsOneWidget);
     await tester.scrollUntilVisible(

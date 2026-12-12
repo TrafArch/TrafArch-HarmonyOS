@@ -1,23 +1,25 @@
 part of 'gallery_app.dart';
 
-/// Recolors the original two-color artwork without tinting its entire bitmap.
-class _GalleryBrandColors extends ColorMapper {
-  const _GalleryBrandColors(this.foreground, this.background);
-  final Color foreground, background;
-  @override
-  Color substitute(
-    String? id,
-    String elementName,
-    String attributeName,
-    Color color,
-  ) => color == const Color(0xff4e7098) ? foreground : background;
-  @override
-  bool operator ==(Object other) =>
-      other is _GalleryBrandColors &&
-      other.foreground == foreground &&
-      other.background == background;
-  @override
-  int get hashCode => Object.hash(foreground, background);
+/// Match the two red channel values in app_mark.svg to the animated colours.
+/// Applying the filter at paint time keeps a single cached SVG picture.
+ColorFilter _galleryBrandFilter(Color foreground, Color background) {
+  const ink = 78.0;
+  const paper = 213.0;
+  List<double> row(double foreground, double background) {
+    final gain = (background - foreground) * 255 / (paper - ink);
+    return [gain, 0, 0, 0, foreground * 255 - gain * ink];
+  }
+
+  return ColorFilter.matrix([
+    ...row(foreground.r, background.r),
+    ...row(foreground.g, background.g),
+    ...row(foreground.b, background.b),
+    0,
+    0,
+    0,
+    1,
+    0,
+  ]);
 }
 
 extension _GalleryComponents on _GalleryViewState {
@@ -65,11 +67,10 @@ extension _GalleryComponents on _GalleryViewState {
     Color? color,
     double radius = 18,
     bool border = true,
-    GalleryElevation elevation = GalleryElevation.card,
   }) => DecoratedBox(
     decoration: BoxDecoration(
       borderRadius: BorderRadius.circular(radius),
-      boxShadow: t.shadows(elevation),
+      boxShadow: t.shadows(GalleryElevation.card),
     ),
     child: Material(
       color: color ?? t.surface,
@@ -172,7 +173,7 @@ extension _GalleryComponents on _GalleryViewState {
                           key: const ValueKey('gallery-brand-mark'),
                           width: 30,
                           height: 30,
-                          colorMapper: _GalleryBrandColors(t.action, t.tone),
+                          colorFilter: _galleryBrandFilter(t.action, t.tone),
                           excludeFromSemantics: true,
                         ),
                         const SizedBox(width: 8),
@@ -264,58 +265,53 @@ extension _GalleryComponents on _GalleryViewState {
     );
   }
 
-  Widget _header(String title, {bool back = false, List<Widget>? actions}) =>
-      Padding(
-        padding: const EdgeInsets.only(top: 12, bottom: 14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 44),
-              child: Row(
-                children: [
-                  if (back) ...[
-                    _icon(Icons.arrow_back_rounded, '返回', c.back),
-                    const SizedBox(width: 8),
-                  ],
-                  Expanded(
-                    child: Semantics(
-                      header: true,
-                      child: _text(title, role: GalleryTypography.page),
-                    ),
-                  ),
-                  if (actions != null)
-                    _actionGroup('page', actions)
-                  else if (!back)
-                    _actionGroup('page', [
-                      _icon(
-                        Icons.settings_outlined,
-                        '设置',
-                        () => c.navigate(GalleryPage.settings),
-                        outlined: false,
-                        grouped: true,
-                        color: t.text,
-                      ),
-                    ]),
-                ],
+  Widget _header(String title, {bool back = false}) => Padding(
+    padding: const EdgeInsets.only(top: 12, bottom: 14),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Row(
+            children: [
+              if (back) ...[
+                _icon(Icons.arrow_back_rounded, '返回', c.back),
+                const SizedBox(width: 8),
+              ],
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  child: _text(title, role: GalleryTypography.page),
+                ),
               ),
-            ),
-          ],
+              if (!back)
+                _actionGroup('page', [
+                  _icon(
+                    Icons.settings_outlined,
+                    '设置',
+                    () => c.navigate(GalleryPage.settings),
+                    outlined: false,
+                    grouped: true,
+                    color: t.text,
+                  ),
+                ]),
+            ],
+          ),
         ),
-      );
+      ],
+    ),
+  );
 
   Widget _icon(
     IconData icon,
     String label,
     VoidCallback action, {
     Color? color,
-    Color? background,
     bool outlined = true,
     bool grouped = false,
-    double size = 44,
   }) => SizedBox(
-    width: size,
-    height: size,
+    width: 44,
+    height: 44,
     child: IconButton(
       onPressed: action,
       tooltip: label,
@@ -323,7 +319,6 @@ extension _GalleryComponents on _GalleryViewState {
         side: outlined ? BorderSide(color: t.line) : BorderSide.none,
         shape: grouped ? GalleryGeometry.buttonShape : const CircleBorder(),
         foregroundColor: color ?? t.muted,
-        backgroundColor: background,
         padding: EdgeInsets.zero,
       ),
       icon: Icon(icon, size: 21),
@@ -360,23 +355,31 @@ extension _GalleryComponents on _GalleryViewState {
     VoidCallback? action, {
     IconData? icon,
     bool primary = false,
-    bool danger = false,
+    bool dangerFilled = false,
   }) {
     final style = ButtonStyle(
       minimumSize: const WidgetStatePropertyAll(Size(0, 48)),
       padding: const WidgetStatePropertyAll(
         EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       ),
-      backgroundColor: WidgetStatePropertyAll(primary ? t.action : t.surface),
+      backgroundColor: WidgetStatePropertyAll(
+        dangerFilled
+            ? t.dangerFill
+            : primary
+            ? t.action
+            : t.surface,
+      ),
       foregroundColor: WidgetStatePropertyAll(
-        danger
-            ? t.danger
+        dangerFilled
+            ? t.onDangerFill
             : primary
             ? t.onAction
             : t.onTone,
       ),
       side: WidgetStatePropertyAll(
-        BorderSide(color: primary ? Colors.transparent : t.outline),
+        BorderSide(
+          color: primary || dangerFilled ? Colors.transparent : t.outline,
+        ),
       ),
       shape: const WidgetStatePropertyAll(GalleryGeometry.buttonShape),
       textStyle: const WidgetStatePropertyAll(GalleryTypography.button),
@@ -401,7 +404,7 @@ extension _GalleryComponents on _GalleryViewState {
     );
   }
 
-  Widget _chip(String label, {Color? color, FontWeight? weight}) => Container(
+  Widget _chip(String label, {FontWeight? weight}) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
     decoration: BoxDecoration(
       color: t.secondaryContainer,
@@ -411,16 +414,12 @@ extension _GalleryComponents on _GalleryViewState {
       label,
       role: GalleryTypography.caption,
       height: 18 / 11,
-      color: color ?? t.onSecondaryContainer,
+      color: t.onSecondaryContainer,
       weight: weight ?? FontWeight.w500,
     ),
   );
 
-  Widget _sectionTitle(
-    String title, {
-    String? trailing,
-    TextStyle role = GalleryTypography.section,
-  }) => Padding(
+  Widget _sectionTitle(String title, {String? trailing}) => Padding(
     padding: const EdgeInsets.fromLTRB(2, 20, 2, 10),
     child: Wrap(
       alignment: WrapAlignment.spaceBetween,
@@ -428,19 +427,14 @@ extension _GalleryComponents on _GalleryViewState {
       runSpacing: 4,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        _text(title, role: role),
+        _text(title, role: GalleryTypography.section),
         if (trailing != null)
           _text(trailing, role: GalleryTypography.caption, color: t.muted),
       ],
     ),
   );
 
-  Widget _kv(
-    String label,
-    String? value, {
-    double labelWidth = 112,
-    bool mono = false,
-  }) => Container(
+  Widget _kv(String label, String? value, {bool mono = false}) => Container(
     constraints: const BoxConstraints(minHeight: 44),
     padding: const EdgeInsets.symmetric(vertical: 11),
     decoration: BoxDecoration(
@@ -450,7 +444,7 @@ extension _GalleryComponents on _GalleryViewState {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          width: math.min(labelWidth, MediaQuery.sizeOf(context).width * .35),
+          width: math.min(112.0, MediaQuery.sizeOf(context).width * .35),
           child: _text(label, role: GalleryTypography.label, color: t.muted),
         ),
         const SizedBox(width: 12),
@@ -608,47 +602,31 @@ extension _GalleryComponents on _GalleryViewState {
   Widget _amount(
     GalleryCard card, {
     double size = 36,
-    Color? color,
     FontWeight weight = FontWeight.w600,
     Alignment alignment = Alignment.centerLeft,
   }) => LayoutBuilder(
     builder: (context, constraints) {
-      final value = card.balance(c.includeOverdraft);
+      final value = c.balanceFor(card);
+      final known = RegExp(r'\d').hasMatch(value);
       return Semantics(
-        label: card.unknownBalance ? '余额暂不可用' : '余额 $value',
+        label: known ? '余额 $value' : '余额暂不可用',
         child: FittedBox(
           fit: BoxFit.scaleDown,
           alignment: alignment,
           child: _text(
-            card.unknownBalance ? '余额暂不可用' : value,
-            size: card.unknownBalance
+            known ? value : '余额暂不可用',
+            size: !known
                 ? math.min(size, 19)
                 : value.length > 11
                 ? size * .78
                 : size,
             weight: weight,
-            color: color,
             height: 1.2,
           ),
         ),
       );
     },
   );
-
-  Color _faceForeground(GalleryCard card, {bool secondary = false}) =>
-      _faceForegroundOf(card, secondary: secondary);
-
-  /// Text colour for wallet rows and other plain surfaces. Image faces keep
-  /// the light foreground because the photo scrim darkens them; plain cards
-  /// follow the semantic card tokens in both themes (spec 2.5 §3).
-  Color _walletForeground(GalleryCard card, {bool secondary = false}) {
-    if (card.image != null) {
-      return secondary
-          ? GalleryCardFace.imageSecondaryForeground
-          : GalleryCardFace.imageForeground;
-    }
-    return secondary ? t.cardTextSecondary : t.cardTextPrimary;
-  }
 
   List<Color> _faceColors(String face) {
     final palette = GalleryCardFace.byId(face);
@@ -671,11 +649,11 @@ extension _GalleryComponents on _GalleryViewState {
 
   GalleryBalancePresentation _balancePresentation(GalleryCard card) =>
       GalleryBalancePresentation.parse(
-        card.balance(c.includeOverdraft),
+        c.balanceFor(card),
         currencyCode: card.currency?.name.toUpperCase(),
       );
 
-  Widget _cardBadge(GalleryCard card, {required String id}) {
+  Widget _cardBadge(GalleryCard card, _FaceInk? ink, {required String id}) {
     final brands = _faceBrands(card);
     Widget logo(String brand) => _brandLogo(card, brand, id: id, t: t);
     return SizedBox(
@@ -683,11 +661,15 @@ extension _GalleryComponents on _GalleryViewState {
       width: 48,
       height: 56,
       child: brands.isEmpty
-          ? Icon(
-              Icons.contactless_outlined,
-              key: ValueKey('$id-contactless-${card.id}'),
-              size: 32,
-              color: card.image == null ? t.onTone : _faceForeground(card),
+          ? _faceRegion(
+              ink,
+              _FaceField.badge,
+              Icon(
+                Icons.contactless_outlined,
+                key: ValueKey('$id-contactless-${card.id}'),
+                size: 32,
+                color: ink?.primary ?? t.onTone,
+              ),
             )
           : brands.length == 1
           ? Center(child: logo(brands.single))
@@ -702,8 +684,9 @@ extension _GalleryComponents on _GalleryViewState {
     );
   }
 
-  Widget _cardMetadata(GalleryCard card, {required String id}) {
-    final color = _walletForeground(card, secondary: true);
+  Widget _cardMetadata(GalleryCard card, _FaceInk? ink, {required String id}) {
+    final color = ink?.secondary ?? t.cardTextSecondary;
+    const caption = GalleryTypography.caption;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -725,19 +708,28 @@ extension _GalleryComponents on _GalleryViewState {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  _text(
-                    '${card.city} · ${card.type}',
-                    role: GalleryTypography.body,
-                    size: 16,
-                    height: 24 / 16,
-                    weight: FontWeight.w600,
-                    color: color,
+                  _faceRegion(
+                    ink,
+                    _FaceField.number,
+                    _text(
+                      '${card.city} · ${card.type}',
+                      role: caption,
+                      size: 13,
+                      height: 18 / 13,
+                      color: color,
+                    ),
                   ),
                   const SizedBox(width: 12),
-                  _text(
-                    '最近读取 ${card.readDateLabel}',
-                    role: GalleryTypography.caption,
-                    color: color,
+                  _faceRegion(
+                    ink,
+                    _FaceField.date,
+                    _text(
+                      '最近读取 ${card.readDateLabel}',
+                      role: caption,
+                      size: 11,
+                      height: 16 / 11,
+                      color: color,
+                    ),
                   ),
                 ],
               ),
@@ -748,8 +740,11 @@ extension _GalleryComponents on _GalleryViewState {
     );
   }
 
-  Widget _face(GalleryCard card) {
-    final foreground = _faceForeground(card);
+  Widget _face(GalleryCard card) =>
+      _withFaceInk(card, (ink) => _homeFace(card, ink));
+
+  Widget _homeFace(GalleryCard card, _FaceInk? ink) {
+    final foreground = ink?.primary ?? _faceForegroundOf(card);
     final cardNumber = _faceCardNumberText(card);
     final balance = _balancePresentation(card);
     final currencyLabel = _faceCurrencyLabel(balance.currencyLabel);
@@ -762,7 +757,7 @@ extension _GalleryComponents on _GalleryViewState {
     );
     final unitStyle = GalleryTypography.caption.copyWith(
       inherit: false,
-      color: foreground,
+      color: ink?.secondary ?? foreground,
       fontSize: 14,
       height: 20 / 14,
     );
@@ -810,7 +805,9 @@ extension _GalleryComponents on _GalleryViewState {
         fit: StackFit.passthrough,
         children: [
           if (card.image != null)
-            Positioned.fill(child: _FaceCropImage(card: card)),
+            Positioned.fill(
+              child: _FaceCropImage(card: card, ink: ink!),
+            ),
           Padding(
             padding: const EdgeInsets.all(20),
             child: IntrinsicHeight(
@@ -819,13 +816,17 @@ extension _GalleryComponents on _GalleryViewState {
                 children: [
                   Align(
                     alignment: Alignment.topLeft,
-                    child: Text(
-                      card.name,
-                      key: ValueKey('face-title-${card.id}'),
-                      style: GalleryTypography.card.copyWith(
-                        color: foreground,
-                        fontSize: 20,
-                        height: 26 / 20,
+                    child: _faceRegion(
+                      ink,
+                      _FaceField.title,
+                      Text(
+                        card.name,
+                        key: ValueKey('face-title-${card.id}'),
+                        style: GalleryTypography.card.copyWith(
+                          color: ink?.title ?? foreground,
+                          fontSize: 20,
+                          height: 26 / 20,
+                        ),
                       ),
                     ),
                   ),
@@ -839,28 +840,24 @@ extension _GalleryComponents on _GalleryViewState {
                             mainAxisAlignment: MainAxisAlignment.end,
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              amount,
+                              _faceRegion(ink, _FaceField.amount, amount),
                               const SizedBox(height: 4),
-                              Container(
-                                key: ValueKey('face-card-number-${card.id}'),
-                                decoration: card.image != null && !t.dark
-                                    ? BoxDecoration(
-                                        color: Colors.black.withValues(
-                                          alpha: .35,
-                                        ),
-                                        borderRadius: BorderRadius.circular(6),
-                                      )
-                                    : null,
-                                child: Text(
-                                  cardNumber,
-                                  semanticsLabel: '卡号，$cardNumber',
-                                  textAlign: TextAlign.left,
-                                  style: GalleryTypography.field.copyWith(
-                                    fontFamily: 'monospace',
-                                    fontSize: 14,
-                                    height: 20 / 14,
-                                    fontWeight: FontWeight.w500,
-                                    color: foreground,
+                              _faceRegion(
+                                ink,
+                                _FaceField.number,
+                                Container(
+                                  key: ValueKey('face-card-number-${card.id}'),
+                                  child: Text(
+                                    cardNumber,
+                                    semanticsLabel: '卡号，$cardNumber',
+                                    textAlign: TextAlign.left,
+                                    style: GalleryTypography.field.copyWith(
+                                      fontFamily: 'monospace',
+                                      fontSize: 14,
+                                      height: 20 / 14,
+                                      fontWeight: FontWeight.w500,
+                                      color: ink?.secondary ?? foreground,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -885,105 +882,74 @@ extension _GalleryComponents on _GalleryViewState {
 
   Widget _navigation() {
     const pages = GalleryController.visibleMainPages;
-    const names = ['首页', '行程', '专家', '卡包'];
-    const icons = [
-      Icons.home_outlined,
-      Icons.route_outlined,
-      Icons.science_outlined,
-      Icons.credit_card_outlined,
-    ];
+    const names = _galleryDestinationLabels;
+    const icons = _galleryDestinationIcons;
     final selectedIndex = pages.indexOf(c.mainPage);
     final layout = _navLayout;
     final windowWidth =
         MediaQuery.sizeOf(context).width -
         MediaQuery.paddingOf(context).horizontal;
-    // 4 * 48dp targets + 10dp track padding + three 5dp gaps.
-    final side = ((windowWidth - 217) / 2).clamp(0.0, 16.0);
-    final floatingRadius = BorderRadius.circular(31 + _extraTextScale * 10);
+    final side = ((windowWidth - pages.length * 48) / 2).clamp(0.0, 16.0);
+    final floatingRadius = BorderRadius.circular(layout.contentHeight / 2);
+    final floatingShape = RoundedSuperellipseBorder(
+      borderRadius: floatingRadius,
+    );
+    final border = t.floatingNavigationBorder;
+
+    void select(int index) {
+      final page = pages[index];
+      if (page == c.mainPage) return;
+      if (c.hapticEnabled) HapticFeedback.selectionClick();
+      c.navigate(page);
+    }
+
     final bar = Container(
       key: const ValueKey('nav-bar'),
       height: layout.contentHeight,
-      padding: EdgeInsets.fromLTRB(
-        c.docked ? 8 : 5,
-        c.docked ? 4 : 5,
-        c.docked ? 8 : 5,
-        c.docked ? 0 : 5,
-      ),
-      decoration: BoxDecoration(
-        color: c.docked
-            ? t.dockedNavigationSurface
-            : t.surface.withValues(alpha: .78),
-        borderRadius: c.docked ? null : floatingRadius,
-      ),
-      foregroundDecoration: c.docked
-          ? null
-          : BoxDecoration(
-              borderRadius: floatingRadius,
-              border: t.floatingNavigationBorder,
+      padding: c.docked ? const EdgeInsets.fromLTRB(8, 4, 8, 0) : null,
+      decoration: c.docked
+          ? BoxDecoration(color: t.dockedNavigationSurface)
+          : ShapeDecoration(
+              color: t.surface.withValues(alpha: .78),
+              shape: floatingShape,
             ),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final gap = c.docked ? 0.0 : 5.0;
-          final itemWidth =
-              (constraints.maxWidth - gap * (pages.length - 1)) / pages.length;
+          final itemWidth = constraints.maxWidth / pages.length;
           final showLabels = names.every(
             (name) =>
                 _measureTextWidth(name, GalleryTypography.navigation) + 8 <=
                 itemWidth,
           );
-          return Stack(
+          Widget items(int? previewIndex) => Row(
             children: [
-              if (!c.docked && selectedIndex >= 0)
-                AnimatedPositioned(
-                  duration: _reduceMotion
-                      ? Duration.zero
-                      : _GalleryMotion.capsule,
-                  curve: _GalleryMotion.curve,
-                  left: selectedIndex * (itemWidth + gap),
-                  top: 0,
-                  bottom: 0,
-                  width: itemWidth,
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      key: const ValueKey('nav-capsule'),
-                      decoration: BoxDecoration(
-                        color: t.tone,
-                        borderRadius: BorderRadius.circular(
-                          25 + _extraTextScale * 10,
-                        ),
-                      ),
-                    ),
+              for (var index = 0; index < pages.length; index++)
+                Expanded(
+                  child: _GalleryNavigationItem(
+                    key: ValueKey('nav-${pages[index].name}'),
+                    label: names[index],
+                    icon: icons[index],
+                    selected: selectedIndex == index,
+                    highlighted: (previewIndex ?? selectedIndex) == index,
+                    docked: c.docked,
+                    tokens: t,
+                    reduceMotion: _reduceMotion,
+                    showLabel: showLabels,
+                    onTap: () => select(index),
                   ),
                 ),
-              Row(
-                children: [
-                  for (var i = 0; i < pages.length; i++) ...[
-                    if (i > 0 && !c.docked) const SizedBox(width: 5),
-                    Expanded(
-                      child: _GalleryNavigationItem(
-                        key: ValueKey('nav-${pages[i].name}'),
-                        label: names[i],
-                        icon: icons[i],
-                        selected: selectedIndex == i,
-                        docked: c.docked,
-                        tokens: t,
-                        reduceMotion: _reduceMotion,
-                        showLabel: showLabels,
-                        onTap: () {
-                          // Page switches acknowledge through the system
-                          // haptic API; re-tapping the current page is inert
-                          // and the user preference can mute it entirely.
-                          if (pages[i] != c.mainPage && c.hapticEnabled) {
-                            HapticFeedback.selectionClick();
-                          }
-                          c.navigate(pages[i]);
-                        },
-                      ),
-                    ),
-                  ],
-                ],
-              ),
             ],
+          );
+          if (c.docked) return items(null);
+          return _GalleryFloatingTrack(
+            count: pages.length,
+            selectedIndex: selectedIndex,
+            itemWidth: itemWidth,
+            height: layout.contentHeight,
+            color: t.tone,
+            reduceMotion: _reduceMotion,
+            onSelect: select,
+            items: items,
           );
         },
       ),
@@ -1007,15 +973,20 @@ extension _GalleryComponents on _GalleryViewState {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 320),
         child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: floatingRadius,
-            boxShadow: t.floatingNavigationShadows,
+          decoration: ShapeDecoration(
+            shape: floatingShape,
+            shadows: t.floatingNavigationShadows,
           ),
-          child: ClipRRect(
-            borderRadius: floatingRadius,
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-              child: bar,
+          child: Container(
+            foregroundDecoration: border == null
+                ? null
+                : ShapeDecoration(shape: floatingShape.copyWith(side: border)),
+            child: ClipRSuperellipse(
+              borderRadius: floatingRadius,
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: bar,
+              ),
             ),
           ),
         ),
@@ -1048,7 +1019,6 @@ extension _GalleryComponents on _GalleryViewState {
     bool initiallyOpen = false,
     bool collapsible = true,
     bool surface = true,
-    WidgetBuilder? bodyBuilder,
   }) {
     final open =
         !collapsible ||
@@ -1101,12 +1071,10 @@ extension _GalleryComponents on _GalleryViewState {
               surface ? 16 : 0,
               12,
             ),
-            child:
-                bodyBuilder?.call(context) ??
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: children,
-                ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: children,
+            ),
           ),
         ),
       ],
@@ -1357,14 +1325,11 @@ List<String> _faceBrands(GalleryCard card) => [
     if (card.applications.contains(application)) application,
 ];
 
-Color _faceForegroundOf(GalleryCard card, {bool secondary = false}) {
+Color _faceForegroundOf(GalleryCard card) {
   if (card.image != null) {
-    return secondary
-        ? GalleryCardFace.imageSecondaryForeground
-        : GalleryCardFace.imageForeground;
+    return GalleryCardFace.imageForeground;
   }
-  final face = GalleryCardFace.byId(card.face);
-  return secondary ? face.secondaryForeground : face.foreground;
+  return GalleryCardFace.byId(card.face).foreground;
 }
 
 Widget _brandLogo(

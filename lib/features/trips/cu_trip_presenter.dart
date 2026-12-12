@@ -3,7 +3,7 @@ import '../reference_data/data/city_union_lookup_rules.dart';
 import '../reference_data/domain/reference_match.dart';
 import '../transit_analysis/cu_transaction_analysis.dart';
 import 'journey_presentation.dart';
-import 'trip_cards_view.dart';
+import 'trip_card_presentation.dart';
 import 'trip_entry_presenter.dart';
 import 'trip_filters.dart';
 
@@ -14,14 +14,6 @@ enum CuTripSourceFilter {
   foreign,
   other,
 }
-
-const cuTripSourceLabels = {
-  CuTripSourceFilter.transaction: '0x18 交易',
-  CuTripSourceFilter.recharge: '0x10 充值',
-  CuTripSourceFilter.shanghaiForeign: '0x06 交易',
-  CuTripSourceFilter.foreign: '0x1A 交易',
-  CuTripSourceFilter.other: '其他文件',
-};
 
 List<TripCardPresentation<CuTripSourceFilter>> describeCuTrips(
   List<CuTransactionView> transactions, {

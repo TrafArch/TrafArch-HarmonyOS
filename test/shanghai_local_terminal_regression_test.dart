@@ -37,7 +37,7 @@ void main() {
     expect(card.parserId, CardParserIds.tunion);
     expect(
       presentation.applications.where((a) => a.confirmed).map((a) => a.appId),
-      ['tu', 'cu'],
+      ['cu', 'tu'],
     );
     expect(card.transactions.map((t) => t.rawHex), _sampleRows);
     expect(
@@ -155,9 +155,11 @@ void main() {
     final view = await scanHarbinMirrorLedger();
     final card = view.parsedCard!;
     final mirrors = partitionShanghaiMirroredRecords(
-      parserId: card.parserId,
-      displayCardType: CardTypes.regionalTunionType(
-        card.info.applicationSerial,
+      wallet: MirroredWallet.identify(
+        parserId: card.parserId,
+        displayCardType: CardTypes.regionalTunionType(
+          card.info.applicationSerial,
+        ),
       ),
       tunionTransactions: card.transactions,
       cityUnionTransactions: view.cityUnionTransactions,
